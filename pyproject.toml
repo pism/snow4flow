@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=61.0", "setuptools_scm[toml]>=6.2"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snow4flow-db"
+description = "Catalog, access and visualization of Snow4Flow data sets"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-or-later"
+dynamic = ["version"]
+dependencies = [
+    "h5netcdf",
+    "numpy",
+    "pandas",
+    "pism-terra",
+    "pyproj",
+    "xarray",
+    "dask",
+]
+
+[project.optional-dependencies]
+dev = ["black", "isort", "pytest"]
+
+[project.scripts]
+s4f-db = "snow4flow_db.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["snow4flow_db*"]
+
+[tool.setuptools_scm]
+fallback_version = "0.0.0"
+
+[tool.black]
+line-length = 120
+target-version = ["py312"]
+
+[tool.isort]
+profile = "black"
+line_length = 120
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
