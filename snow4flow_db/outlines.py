@@ -208,7 +208,7 @@ class Outlines:
                 logger.info("loaded %d %s outlines at %g m", len(frame), kind, tolerance)
         return held[1]
 
-    def select(self, kind: str, bbox: tuple[float, float, float, float]) -> dict[str, Any]:
+    def select(self, kind: str, bbox: tuple[float, float, float, float], crs: str | None = None) -> dict[str, Any]:
         """
         Return the outlines that touch a bounding box.
 
@@ -222,22 +222,31 @@ class Outlines:
         kind : str
             One of :data:`KINDS`.
         bbox : tuple of float
-            ``xmin, ymin, xmax, ymax`` in the map projection.
+            ``xmin, ymin, xmax, ymax`` in ``crs``.
+        crs : str, optional
+            Projection of the box and of the result; CARRA2's by default.
 
         Returns
         -------
         dict
-            A GeoJSON feature collection of lines in the map projection, with
+            A GeoJSON feature collection of lines in ``crs``, with
             the ``tolerance`` of the level it was taken from.
         """
         import numpy as np  # pylint: disable=import-outside-toplevel
         import shapely  # pylint: disable=import-outside-toplevel
 
+        if crs is not None:
+            from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+
+            bbox = Transformer.from_crs(crs, carra2.PROJ, always_xy=True).transform_bounds(*bbox, densify_pts=21)
+            to_view = Transformer.from_crs(carra2.PROJ, crs, always_xy=True)
         wanted = (bbox[2] - bbox[0]) / VIEW_DETAIL
         tolerance = max([t for t in TOLERANCES if t <= wanted], default=TOLERANCES[0])
         frame = self._frame(kind, tolerance)
         chosen = frame.iloc[frame.sindex.query(_box(bbox))]
         lines = shapely.clip_by_rect(shapely.boundary(chosen.geometry.values), *bbox)
+        if crs is not None:
+            lines = shapely.transform(lines, lambda xy: np.column_stack(to_view.transform(xy[:, 0], xy[:, 1])))
         lines = shapely.transform(lines, np.round)  # whole metres
         features = []
         columns = [c for c in COLUMNS if c in chosen.columns]

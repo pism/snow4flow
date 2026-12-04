@@ -74,10 +74,14 @@ each file is listed once and new downloads go to the common root.
 s4f-db serve            # then open http://127.0.0.1:8765
 ```
 
-A map of any catalogued CARRA2 variable, level and date in CARRA2's own projection, turned north-up
-for Alaska, Arctic Canada or Svalbard; click for a time series at a cell. Only the storage chunks a
-view touches are read and they are kept in memory (about 2.7 GB at most; `S4F_VIEWER_CACHE` sets
-the number of chunks), so a first look at an area and period is slow and everything near it is fast.
+A map of any catalogued CARRA2 variable, level and date; click for a time series at a cell. Each
+region is drawn in the projection its simulations use, north-up: Alaska in EPSG:5936, Arctic Canada
+and Svalbard in EPSG:3413. The whole Arctic is drawn on CARRA2's own grid. The files are never
+reprojected: the server warps the part of the field in view into the map's projection per image.
+
+Only the storage chunks a view touches are read and they are kept in memory (about 2.7 GB at most;
+`S4F_VIEWER_CACHE` sets the number of chunks), so a first look at an area and period is slow and
+everything near it is fast.
 
 Glacier outlines are two optional layers, RGI glacier complexes (-C-) and glaciers (-G-), each
 with its own switch. Import them once (the complexes take a couple of minutes; from a network

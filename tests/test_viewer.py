@@ -101,6 +101,60 @@ def test_render_draws_the_grid_and_leaves_the_rest_clear(client):
     assert len(np.unique(image[:, :20, :3].reshape(-1, 3), axis=0)) == 1  # a uniform field is one colour
 
 
+def test_views_in_a_regional_projection_are_warped(client, tmp_path):
+    catalog = client.get("/api/catalog").json()
+    assert list(catalog["views"]) == ["EPSG:5936", "EPSG:3413"] and "+lon_0=-150" in catalog["views"]["EPSG:5936"]
+    xmin, ymin, xmax, ymax = catalog["extent"]
+    to_view = Transformer.from_crs(carra2.PROJ, "EPSG:5936", always_xy=True)
+    # A box in EPSG:5936 around the grid's centre, three grids wide: the grid is a turned patch in its middle.
+    cx, cy = to_view.transform((xmin + xmax) / 2, (ymin + ymax) / 2)
+    half = 1.5 * (xmax - xmin)
+    query = {
+        "frequency": "daily",
+        "variable": "t",
+        "date": "2000-07-15",
+        "level": 700,
+        "CRS": "EPSG:5936",
+        "BBOX": f"{cx - half},{cy - half},{cx + half},{cy + half}",
+        "WIDTH": 60,
+        "HEIGHT": 60,
+        "vmin": 0,
+        "vmax": 1000,
+    }
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params=query).content)))
+    drawn = image[..., 3] == 255
+    assert drawn[30, 30] and not drawn[0].any() and not drawn[-1].any() and not drawn[:, 0].any()
+    # 5 x 4 cells of 2.5 km in pixels of 625 m (the two projections differ in scale by under a percent).
+    assert abs(drawn.sum() - 20 * 16) < 40
+    rows = np.flatnonzero(drawn.any(axis=1))
+    assert rows[-1] - rows[0] + 1 > 16  # turned by 120 degrees, so taller than the upright grid
+
+    field = client.get("/api/field", params={**query, "bbox": query["BBOX"], "crs": "EPSG:5936"}).json()
+    assert field["vmin"] == 701.0
+    series = client.get(
+        "/api/point",
+        params={"frequency": "daily", "variable": "t", "level": 700, "crs": "EPSG:5936", "x": cx, "y": cy}
+        | {"start": "2000-07-15", "end": "2000-07-15"},
+    ).json()
+    assert series["values"] == [701.0] and xmin < series["x"] < xmax
+
+    assert client.get("/api/render", params={**query, "CRS": "EPSG:3857"}).status_code == 400
+
+    frame = gpd.GeoDataFrame(
+        {"rgi_id": ["RGI-C-1"]}, geometry=[shapely.box(-150.0, 62.0, -149.8, 62.1)], crs="EPSG:4326"
+    )
+    frame.to_file(tmp_path / "c.gpkg", driver="GPKG")
+    import_outlines("complexes", tmp_path / "c.gpkg", outlines_dir(tmp_path / "snow4flow.db"))
+    gx, gy = Transformer.from_crs("EPSG:4326", "EPSG:5936", always_xy=True).transform(-149.9, 62.05)
+    box = f"{gx - 5e4},{gy - 5e4},{gx + 5e4},{gy + 5e4}"
+    (feature,) = client.get("/api/outlines", params={"kind": "complexes", "crs": "EPSG:5936", "bbox": box}).json()[
+        "features"
+    ]
+    ring = np.array(feature["geometry"]["coordinates"])
+    assert np.abs(ring - [gx, gy]).max() < 1.5e4  # in EPSG:5936, around the point asked for
+    assert client.get("/api/outlines", params={"kind": "complexes", "crs": "EPSG:4326", "bbox": box}).status_code == 400
+
+
 def test_point_series(client):
     catalog = client.get("/api/catalog").json()
     xmin, ymin, _, _ = catalog["extent"]

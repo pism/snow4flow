@@ -61,7 +61,7 @@
 <aside>
   <div>
     <h1>Snow4Flow data</h1>
-    <div class="sub">CARRA2 as downloaded, on its native grid</div>
+    <div class="sub">CARRA2 as downloaded, drawn in each region's projection</div>
   </div>
   <div><label for="region">Region</label>
     <select id="region">
@@ -124,15 +124,18 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const state = { layers: [], layer: null, clicked: null };
-// Views with north up at their central meridian: [west, south, east, north] in degrees.
-// Alaska's meridian is that of EPSG:5936.
+// Regional views are drawn in the projection the simulations of that region use, turned so
+// north is up at `meridian`; the field is warped into it by the server. The whole Arctic is
+// shown on CARRA2's own grid. `box` is [west, south, east, north] in degrees.
 const REGIONS = {
-  alaska: { meridian: -150, box: [-170, 54, -130, 71.5] },
-  canada: { meridian: -80, box: [-100, 73, -60, 84] },
-  svalbard: { meridian: 20, box: [8, 76, 34, 81] },
-  arctic: { meridian: -30, box: null },
+  alaska: { crs: "EPSG:5936", meridian: -150, box: [-170, 54, -130, 71.5] },
+  canada: { crs: "EPSG:3413", meridian: -80, box: [-100, 73, -60, 84] },
+  svalbard: { crs: "EPSG:3413", meridian: 20, box: [8, 76, 34, 81] },
+  arctic: { crs: "CARRA2", meridian: -30, box: null },
 };
-let gridExtent, gridMeridian = -30;
+const viewCrs = () => map.getView().getProjection().getCode();
+let gridExtent, outlineLayers = [];
+const meridians = {};   // central meridian of each projection, degrees
 let map, dataLayer, dataSource, marker;
 const OUTLINE_COLOURS = { complexes: "#111111", glaciers: "#c2185b" };
 
@@ -204,15 +207,27 @@ function step(direction) {
 // Turn the map so the region's central meridian points up, and fit the region.
 function showRegion() {
   const region = REGIONS[$("region").value];
-  const view = map.getView();
-  view.setRotation((region.meridian - gridMeridian) * Math.PI / 180);
+  const changed = !map.getView() || viewCrs() !== region.crs;
+  const view = new ol.View({
+    projection: region.crs,
+    rotation: (region.meridian - meridians[region.crs]) * Math.PI / 180,
+    center: [0, 0], zoom: 2,
+  });
+  map.setView(view);
+  if (changed) {   // coordinates held from the previous projection mean nothing here
+    state.clicked = null;
+    marker.setGeometry(null);
+    $("chart").style.display = "none";
+  }
+  for (const entry of outlineLayers) { entry.extent = null; entry.source.clear(true); }
   if (!region.box) { view.fit(gridExtent); return; }
   const [west, south, east, north] = region.box;
   const ring = [];
   for (let i = 0; i <= 20; i++) ring.push([west + (east - west) * i / 20, south]);
   for (let i = 0; i <= 20; i++) ring.push([east - (east - west) * i / 20, north]);
   ring.push(ring[0]);
-  view.fit(new ol.geom.Polygon([ring]).transform("EPSG:4326", "CARRA2"), { padding: [20, 20, 20, 20] });
+  view.fit(new ol.geom.Polygon([ring]).transform("EPSG:4326", region.crs), { padding: [20, 20, 20, 20] });
+  outlineLayers.forEach((entry) => entry.load());
 }
 
 let request = 0;
@@ -223,7 +238,7 @@ async function refresh() {
   let info;
   try {
     const bbox = map.getView().calculateExtent(map.getSize()).join(",");
-    const response = await fetch("/api/field?" + new URLSearchParams({ ...params, bbox }));
+    const response = await fetch("/api/field?" + new URLSearchParams({ ...params, bbox, crs: viewCrs() }));
     info = await response.json();
     if (!response.ok) throw new Error(info.error || response.statusText);
   } catch (error) {
@@ -259,6 +274,7 @@ async function loadSeries() {
   params.start = layer.frequency === "daily" ? `${year}-01-01` : layer.time_start.slice(0, 10);
   params.end = layer.frequency === "daily" ? `${year}-12-31` : layer.time_end.slice(0, 10);
   [params.x, params.y] = state.clicked;
+  params.crs = viewCrs();
   $("chart").style.display = "block";
   $("ctitle").textContent = "Reading…";
   $("cwhere").textContent = "";
@@ -318,9 +334,12 @@ async function start() {
   if (!catalog.layers.length) { setStatus("The catalog holds no files yet. Run `s4f-db ingest` first.", true); return; }
 
   proj4.defs("CARRA2", catalog.proj);
+  for (const [code, definition] of Object.entries(catalog.views)) proj4.defs(code, definition);
   ol.proj.proj4.register(proj4);
-  const projection = ol.proj.get("CARRA2");
-  projection.setExtent(catalog.extent);
+  ol.proj.get("CARRA2").setExtent(catalog.extent);
+  for (const [code, definition] of Object.entries({ CARRA2: catalog.proj, ...catalog.views })) {
+    meridians[code] = Number((definition.match(/\+lon_0=(-?[\d.]+)/) || [0, 0])[1]);
+  }
 
   const groups = {};
   for (const layer of catalog.layers) {
@@ -332,14 +351,14 @@ async function start() {
       `<option value="${l.id}">${l.long_name} (${l.variable})</option>`).join("") + "</optgroup>").join("");
 
   const base = new ol.layer.Tile({ source: new ol.source.OSM(), opacity: 0.6 });
-  dataSource = new ol.source.ImageWMS({ url: "/api/render", params: {}, ratio: 1, hidpi: false, projection });
+  dataSource = new ol.source.ImageWMS({ url: "/api/render", params: {}, ratio: 1, hidpi: false });   // drawn in the view's projection, sent as CRS
   dataLayer = new ol.layer.Image({ source: dataSource, opacity: 0.85, visible: false });
   dataSource.on("imageloaderror", () => setStatus("The map image could not be drawn.", true));
 
   // One layer per imported outline set, each with its own switch. The server sends the part of
   // the outlines inside the box asked for, at a detail that suits its width, so each set is
   // fetched again whenever the view leaves that box or zooms well into it.
-  const outlineLayers = (catalog.outlines || []).map(({ kind, label }) => {
+  outlineLayers = (catalog.outlines || []).map(({ kind, label }) => {
     const colour = OUTLINE_COLOURS[kind] || "#111111";
     const source = new ol.source.Vector();
     const entry = { kind, source, extent: null, resolution: Infinity, request: 0 };
@@ -356,10 +375,10 @@ async function start() {
       const extent = ol.extent.buffer(seen, ol.extent.getWidth(seen) * 0.25);
       const request = ++entry.request;
       try {
-        const response = await fetch(`/api/outlines?kind=${kind}&bbox=${extent.map(Math.round).join(",")}`);
+        const response = await fetch(`/api/outlines?kind=${kind}&crs=${viewCrs()}&bbox=${extent.map(Math.round).join(",")}`);
         if (!response.ok) throw new Error((await response.json()).error || response.statusText);
         const features = new ol.format.GeoJSON().readFeatures(await response.json());
-        if (request !== entry.request) return;   // a newer view has been asked for meanwhile
+        if (request !== entry.request || view !== map.getView()) return;   // a newer view has been asked for meanwhile
         source.clear(true);
         source.addFeatures(features);
         entry.extent = extent;
@@ -387,19 +406,19 @@ async function start() {
   map = new ol.Map({
     target: "map",
     layers: [base, dataLayer, ...outlineLayers.map((o) => o.layer).reverse(), markerLayer],
-    view: new ol.View({ projection, center: ol.extent.getCenter(catalog.extent), zoom: 1 }),
+    view: null,
   });
   gridExtent = catalog.extent;
-  gridMeridian = Number((catalog.proj.match(/\+lon_0=(-?[\d.]+)/) || [0, -30])[1]);
   showRegion();
   map.addControl(new ol.control.ScaleLine());
 
   map.on("singleclick", (event) => {
-    if (!ol.extent.containsCoordinate(catalog.extent, event.coordinate)) return;
+    if (!ol.extent.containsCoordinate(catalog.extent, ol.proj.transform(event.coordinate, viewCrs(), "CARRA2"))) return;
     state.clicked = event.coordinate;
     marker.setGeometry(new ol.geom.Point(event.coordinate));
     loadSeries();
   });
+  // Registered on the map, not the view, so it survives a change of region.
   map.on("moveend", () => outlineLayers.forEach((entry) => entry.load()));
   map.on("pointermove", (event) => {
     const mine = outlineLayers.map((o) => o.layer);

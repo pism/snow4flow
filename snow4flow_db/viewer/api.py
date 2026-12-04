@@ -1,8 +1,9 @@
 """
 Web service behind the viewer.
 
-Everything is drawn in CARRA2's own projection, so a map image is a crop of
-the native grid, never a reprojection. Only the storage chunks a view touches
+The whole-Arctic map is drawn in CARRA2's own projection, where an image is a
+crop of the native grid; regional maps are drawn in the projection the
+simulations of that region use, and the field is warped into it per image. Only the storage chunks a view touches
 are read, and they are kept in memory, so panning, zooming and stepping to a
 neighbouring day mostly re-crop what is already there.
 
@@ -22,7 +23,9 @@ import io
 import logging
 import os
 import threading
+import warnings
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +59,13 @@ TOLERANCE = {"daily": pd.Timedelta(hours=36), "monthly": pd.Timedelta(days=20)}
 #: Largest image side served, pixels.
 MAX_PIXELS = 4096
 
+#: Projections a map may be drawn in besides CARRA2's own: the ones the regional simulations
+#: use. Fields stay on the CARRA2 grid and are warped into these when drawn.
+VIEW_CRS = ("EPSG:5936", "EPSG:3413")
+
+#: Name of CARRA2's own projection in requests.
+NATIVE = "CARRA2"
+
 #: Default colour map per variable; anything else gets ``viridis``.
 COLORMAPS = {
     "t": "RdYlBu_r",
@@ -70,6 +80,27 @@ COLORMAPS = {
     "ssr": "inferno",
     "ssrd": "inferno",
 }
+
+
+def _proj4(crs: str) -> str:
+    """
+    Return the PROJ string of a projection, for the map page.
+
+    Parameters
+    ----------
+    crs : str
+        Anything pyproj understands.
+
+    Returns
+    -------
+    str
+        The PROJ string.
+    """
+    from pyproj import CRS  # pylint: disable=import-outside-toplevel
+
+    with warnings.catch_warnings():  # pyproj warns that a PROJ string says less than the full definition
+        warnings.simplefilter("ignore")
+        return CRS.from_user_input(crs).to_proj4()
 
 
 def _chunk_around(sizes: tuple[int, ...], first: int, last: int) -> tuple[int, int]:
@@ -110,6 +141,54 @@ def _tiles(sizes: tuple[int, ...], first: int, last: int) -> list[tuple[int, int
     """
     edges = np.concatenate([[0], np.cumsum(sizes)])
     return [(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:]) if b > first and a <= last]
+
+
+@lru_cache(maxsize=None)
+def _to_native(crs: str | None) -> Any:
+    """
+    Return the transformation from a view projection to the CARRA2 grid's.
+
+    Parameters
+    ----------
+    crs : str or None
+        ``"CARRA2"`` (or None) or one of :data:`VIEW_CRS`.
+
+    Returns
+    -------
+    pyproj.Transformer or None
+        None when the view is in CARRA2's own projection.
+    """
+    from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+
+    if crs in (None, "", NATIVE):
+        return None
+    if crs not in VIEW_CRS:
+        raise ValueError(f"unknown projection {crs!r}; choose from {', '.join((NATIVE, *VIEW_CRS))}")
+    return Transformer.from_crs(crs, carra2.PROJ, always_xy=True)
+
+
+def native_box(
+    bbox: tuple[float, float, float, float] | None, crs: str | None
+) -> tuple[float, float, float, float] | None:
+    """
+    Return the box on the CARRA2 grid that covers a box in a view projection.
+
+    Parameters
+    ----------
+    bbox : tuple of float or None
+        ``xmin, ymin, xmax, ymax`` in ``crs``.
+    crs : str or None
+        ``"CARRA2"`` (or None) or one of :data:`VIEW_CRS`.
+
+    Returns
+    -------
+    tuple of float or None
+        ``xmin, ymin, xmax, ymax`` in CARRA2's projection; None for no box.
+    """
+    transformer = _to_native(crs)
+    if bbox is None or transformer is None:
+        return bbox
+    return transformer.transform_bounds(*bbox, densify_pts=21)
 
 
 class NotAvailable(LookupError):
@@ -166,8 +245,9 @@ class Viewer:
         Returns
         -------
         dict
-            ``layers`` (one per frequency and variable), the map ``proj`` string,
-            the grid ``extent`` (outer cell edges) and the imported ``outlines``.
+            ``layers`` (one per frequency and variable), the grid's ``proj`` string
+            and ``extent`` (outer cell edges), the imported ``outlines`` and the regional
+            ``views`` (projection name to PROJ string).
         """
         with Catalog(self.db, readonly=True) as catalog:
             described = {(v["name"], v["level_type"]): v for v in catalog.variables(carra2.NAME)}
@@ -217,6 +297,7 @@ class Viewer:
             "extent": extent,
             "spacing": carra2.GRID_SPACING,
             "outlines": self.outlines.available(),
+            "views": {crs: _proj4(crs) for crs in VIEW_CRS},
         }
 
     @staticmethod
@@ -414,6 +495,7 @@ class Viewer:
         vmin: float,
         vmax: float,
         colormap: str,
+        crs: str | None = None,
     ) -> bytes:
         """
         Draw a field over a bounding box.
@@ -423,13 +505,16 @@ class Viewer:
         field : dict
             Output of :meth:`field`.
         bbox : tuple of float
-            ``xmin, ymin, xmax, ymax`` in the map projection.
+            ``xmin, ymin, xmax, ymax`` in ``crs``.
         width, height : int
             Image size, pixels.
         vmin, vmax : float
             Values at the ends of the colour map.
         colormap : str
             Matplotlib colour map name.
+        crs : str, optional
+            Projection of the image: CARRA2's own by default, or one of :data:`VIEW_CRS`,
+            into which the field is warped by nearest neighbour.
 
         Returns
         -------
@@ -442,23 +527,36 @@ class Viewer:
         x, y, values = field["x"], field["y"], field["values"]
         xmin, ymin, xmax, ymax = bbox
         dx = dy = carra2.GRID_SPACING
-        # Projected coordinates of the pixel centres, top row first.
+        # Coordinates of the pixel centres, top row first.
         px = xmin + (np.arange(width) + 0.5) * (xmax - xmin) / width
         py = ymax - (np.arange(height) + 0.5) * (ymax - ymin) / height
-        ix = np.rint((px - x[0]) / dx).astype(int)
-        iy = np.rint((py - y[0]) / dy).astype(int)
-        inside_x = (ix >= 0) & (ix < x.size)
-        inside_y = (iy >= 0) & (iy < y.size)
-        crop = values[np.clip(iy, 0, y.size - 1)[:, None], np.clip(ix, 0, x.size - 1)[None, :]]
+        transformer = _to_native(crs)
+        if transformer is None:  # the image is a crop of the grid
+            ix = np.rint((px - x[0]) / dx).astype(int)[None, :]
+            iy = np.rint((py - y[0]) / dy).astype(int)[:, None]
+        else:  # each pixel looks up the cell it falls in
+            gx, gy = transformer.transform(*np.meshgrid(px, py))
+            ix = np.rint((gx - x[0]) / dx).astype(int)
+            iy = np.rint((gy - y[0]) / dy).astype(int)
+        inside = (ix >= 0) & (ix < x.size) & (iy >= 0) & (iy < y.size)
+        crop = values[np.clip(iy, 0, y.size - 1), np.clip(ix, 0, x.size - 1)]
         rgba = matplotlib.colormaps[colormap]((crop - vmin) / (vmax - vmin), bytes=True)
-        visible = np.isfinite(crop) & inside_y[:, None] & inside_x[None, :]
+        visible = np.isfinite(crop) & inside
         rgba[..., 3] = np.where(visible, 255, 0)
         buffer = io.BytesIO()
         Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
         return buffer.getvalue()
 
     def point(
-        self, frequency: str, variable: str, x: float, y: float, level: float | None, start: str, end: str
+        self,
+        frequency: str,
+        variable: str,
+        x: float,
+        y: float,
+        level: float | None,
+        start: str,
+        end: str,
+        crs: str | None = None,
     ) -> dict[str, Any]:
         """
         Read the time series of the cell nearest a point.
@@ -481,6 +579,9 @@ class Viewer:
         dict
             ``times`` (ISO), ``values``, the cell's ``x``/``y``/``latitude``/``longitude``, and ``units``.
         """
+        transformer = _to_native(crs)
+        if transformer is not None:
+            x, y = transformer.transform(x, y)
         first, last = pd.Timestamp(start), pd.Timestamp(end) + pd.Timedelta(hours=23, minutes=59)
         da = self._dataarray(frequency, variable, first, last)
         # The cell's position comes from the projection: the files' 2-D coordinate arrays would be read whole.
@@ -557,22 +658,25 @@ def create_app(db: str | Path | None = None) -> Starlette:
         return tuple(float(v) for v in text.split(",")) if text else None  # type: ignore[return-value]
 
     def field(request: Request) -> Response:
-        entry = viewer.field(*selection(request), box(request))
-        vmin, vmax = viewer.value_range(entry, box(request))
+        bbox = native_box(box(request), param(request, "crs"))
+        entry = viewer.field(*selection(request), bbox)
+        vmin, vmax = viewer.value_range(entry, bbox)
         return JSONResponse({"time": entry["time"], "vmin": vmin, "vmax": vmax, "units": entry["units"]})
 
     def render(request: Request) -> Response:
         bbox = box(request)
         if bbox is None:
             raise ValueError("bbox is required")
-        entry = viewer.field(*selection(request), bbox)
+        crs = param(request, "crs")
+        covered = native_box(bbox, crs)
+        entry = viewer.field(*selection(request), covered)
         width = min(int(param(request, "width", "512")), MAX_PIXELS)
         height = min(int(param(request, "height", "512")), MAX_PIXELS)
-        fitted = viewer.value_range(entry, bbox) if not (param(request, "vmin") and param(request, "vmax")) else None
+        fitted = viewer.value_range(entry, covered) if not (param(request, "vmin") and param(request, "vmax")) else None
         vmin = float(param(request, "vmin") or fitted[0])
         vmax = float(param(request, "vmax") or fitted[1])
         colormap = param(request, "colormap") or COLORMAPS.get(param(request, "variable"), "viridis")
-        png = viewer.render(entry, bbox, width, height, vmin, vmax, colormap)
+        png = viewer.render(entry, bbox, width, height, vmin, vmax, colormap, crs)
         return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
 
     def point(request: Request) -> Response:
@@ -585,13 +689,17 @@ def create_app(db: str | Path | None = None) -> Starlette:
             level,
             param(request, "start"),
             param(request, "end"),
+            param(request, "crs"),
         )
         return JSONResponse(series)
 
     def outlines(request: Request) -> Response:
         bbox = tuple(float(v) for v in param(request, "bbox").split(","))
         try:
-            return JSONResponse(viewer.outlines.select(param(request, "kind", "complexes"), bbox))
+            crs = param(request, "crs")
+            _to_native(crs)  # refuses projections that are not on offer
+            view = None if crs in (None, "", NATIVE) else crs
+            return JSONResponse(viewer.outlines.select(param(request, "kind", "complexes"), bbox, view))
         except FileNotFoundError as error:
             return JSONResponse({"error": str(error)}, status_code=404)
 
