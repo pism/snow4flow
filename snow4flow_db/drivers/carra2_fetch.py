@@ -240,7 +240,7 @@ def resolve_root(catalog: Catalog, frequency: str, root: str | None = None) -> t
     frequency : str
         ``"daily"``, ``"monthly"`` or ``"static"``.
     root : str, optional
-        Root to use; by default the one that already holds most such files,
+        Root to use, by name or by its directory; by default the one that already holds most such files,
         or failing that most CARRA2 files of any frequency.
 
     Returns
@@ -268,7 +268,13 @@ def resolve_root(catalog: Catalog, frequency: str, root: str | None = None) -> t
             )
         root = counts.most_common(1)[0][0] if counts else next(iter(roots))
     if root not in roots:
-        raise ValueError(f"unknown root {root!r}; known roots: {', '.join(roots) or 'none'}")
+        # Not a name: perhaps the directory of a root (symlinks and ``~`` resolved).
+        given = Path(root).expanduser().resolve()
+        match = next((n for n, location in roots.items() if Path(location).resolve() == given), None)
+        if match is None:
+            listing = ", ".join(f"{n} ({location})" for n, location in roots.items()) or "none"
+            raise ValueError(f"unknown root {root!r}; known roots: {listing}")
+        root = match
     location = Path(roots[root])
     parents = Counter(Path(a["relpath"]).parent.parent.as_posix() for a in known(frequency) if a["root"] == root)
     prefix = parents.most_common(1)[0][0] if parents else f"{carra2.NAME}/{frequency}"

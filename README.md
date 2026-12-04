@@ -68,6 +68,29 @@ touched. It can be interrupted and run again; files already there with the right
 `--drop-old-roots` then removes the fully copied old roots from the catalog (not from disk), so
 each file is listed once and new downloads go to the common root.
 
+## Viewer
+
+```bash
+s4f-db serve            # then open http://127.0.0.1:8765
+```
+
+A map of any catalogued CARRA2 variable, level and date in CARRA2's own projection, turned north-up
+for Alaska, Arctic Canada or Svalbard; click for a time series at a cell. Only the storage chunks a
+view touches are read and they are kept in memory (about 2.7 GB at most; `S4F_VIEWER_CACHE` sets
+the number of chunks), so a first look at an area and period is slow and everything near it is fast.
+
+Glacier outlines are two optional layers, RGI glacier complexes (-C-) and glaciers (-G-), each
+with its own switch. Import them once (the complexes take a couple of minutes; from a network
+share, copy the file to a local disk first):
+
+```bash
+s4f-db outlines complexes /path/to/s4f_c.fgb
+s4f-db outlines glaciers /path/to/s4f_g.gpkg
+```
+
+That writes small copies in the map projection at several levels of detail to `outlines/` beside
+the catalog; the sources are not changed.
+
 The catalog lives at `$S4F_DATABASE_DIR/snow4flow.db`, or `~/.local/share/snow4flow/snow4flow.db`;
 `--db` overrides it.
 
@@ -76,6 +99,8 @@ The catalog lives at `$S4F_DATABASE_DIR/snow4flow.db`, or `~/.local/share/snow4f
 - `snow4flow_db/catalog.py` - SQLite schema and queries. Files are stored as root + relative path,
   so relocating data (for instance to S3) changes one row in `roots`.
 - `snow4flow_db/drivers/` - one module per data set: how to recognise, describe and open its files.
+- `snow4flow_db/outlines.py` - glacier outlines for the viewer.
+- `snow4flow_db/viewer/` - the web service and the map page.
 - `snow4flow_db/database.py` - `Database.query(...)` and `QueryResult`.
 - `snow4flow_db/cli.py` - the `s4f-db` command.
 

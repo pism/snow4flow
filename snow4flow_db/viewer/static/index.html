@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snow4Flow data</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@10.2.1/ol.css">
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1c2430; --muted: #5d6b7c; --line: #d9dee5;
+    --accent: #0b6aa2; --error: #b3261e; --map: #dfe6ec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181d; --panel: #1c2229; --text: #e6eaef; --muted: #9aa7b5; --line: #2f3945;
+      --accent: #5fb4e6; --error: #ff8a80; --map: #0f1317;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; background: var(--bg); color: var(--text);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  aside { width: 300px; flex: none; background: var(--panel); border-right: 1px solid var(--line);
+          padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+  h1 { font-size: 17px; margin: 0; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  select, input[type=date], input[type=month], input[type=number] {
+    width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--bg); color: var(--text); font: inherit; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .row > * { flex: 1; }
+  button { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+           color: var(--text); font: inherit; cursor: pointer; flex: none; }
+  button:hover { border-color: var(--accent); }
+  .check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); margin: 0; }
+  .check input { margin: 0; }
+  #legend img { width: 100%; height: 12px; display: block; border-radius: 3px; image-rendering: pixelated; }
+  #legend .ends { display: flex; justify-content: space-between; font-size: 12px; font-variant-numeric: tabular-nums; }
+  #status { font-size: 12px; color: var(--muted); min-height: 2.8em; }
+  #status.error { color: var(--error); }
+  main { flex: 1; position: relative; min-width: 0; }
+  #map { position: absolute; inset: 0; background: var(--map); }
+  #chart { position: absolute; left: 12px; right: 12px; bottom: 12px; background: var(--panel);
+           border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: none; }
+  #chart header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 13px; }
+  #chart .where { color: var(--muted); font-size: 12px; }
+  #chart svg { width: 100%; height: 170px; display: block; margin-top: 4px; }
+  #chart svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  #chart svg .axis { stroke: var(--line); }
+  #chart svg .series { stroke: var(--accent); fill: none; stroke-width: 1.5; }
+  #chart svg .cursor { stroke: var(--muted); stroke-dasharray: 3 3; }
+  #readout { font-variant-numeric: tabular-nums; }
+  @media (max-width: 760px) {
+    body { flex-direction: column; }
+    aside { width: auto; border-right: 0; border-bottom: 1px solid var(--line); max-height: 45%; }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <div>
+    <h1>Snow4Flow data</h1>
+    <div class="sub">CARRA2 as downloaded, on its native grid</div>
+  </div>
+  <div><label for="region">Region</label>
+    <select id="region">
+      <option value="alaska">Alaska</option>
+      <option value="canada">Arctic Canada</option>
+      <option value="svalbard">Svalbard</option>
+      <option value="arctic">Whole domain</option>
+    </select>
+  </div>
+  <div><label for="layer">Variable</label><select id="layer"></select></div>
+  <div id="levelBox"><label for="level">Pressure level (hPa)</label><select id="level"></select></div>
+  <div id="dateBox">
+    <label for="date">Date</label>
+    <div class="row">
+      <button id="prev" title="Previous time step" aria-label="Previous time step">&#9664;</button>
+      <input id="date" type="date">
+      <button id="next" title="Next time step" aria-label="Next time step">&#9654;</button>
+    </div>
+  </div>
+  <div><label for="colormap">Colours</label>
+    <select id="colormap">
+      <option>viridis</option><option>RdYlBu_r</option><option>coolwarm</option><option>Blues</option>
+      <option>PuBu</option><option>inferno</option><option>magma</option><option>cividis</option>
+      <option>terrain</option><option>turbo</option>
+    </select>
+  </div>
+  <div>
+    <label>Colour range</label>
+    <div class="row">
+      <input id="vmin" type="number" step="any" aria-label="Minimum">
+      <input id="vmax" type="number" step="any" aria-label="Maximum">
+    </div>
+    <label class="check" style="margin-top:6px"><input id="auto" type="checkbox" checked> Fit to the field shown</label>
+  </div>
+  <div id="legend">
+    <img id="ramp" alt="">
+    <div class="ends"><span id="lmin"></span><span id="lunits"></span><span id="lmax"></span></div>
+  </div>
+  <div><label for="opacity">Opacity</label><input id="opacity" type="range" min="0" max="1" step="0.05" value="0.85" style="width:100%"></div>
+  <div>
+    <label class="check"><input id="basemap" type="checkbox" checked> Base map</label>
+    <div id="outlineChecks"></div>
+  </div>
+  <div id="status">Loading catalog…</div>
+  <div class="sub">Click the map for a time series at that cell.</div>
+</aside>
+<main>
+  <div id="map"></div>
+  <div id="chart">
+    <header>
+      <div><strong id="ctitle"></strong> <span class="where" id="cwhere"></span></div>
+      <div class="row" style="flex:none"><span id="readout"></span><button id="cclose" aria-label="Close chart">&times;</button></div>
+    </header>
+    <svg id="plot" viewBox="0 0 1000 170" preserveAspectRatio="none"></svg>
+  </div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/proj4@2.12.1/dist/proj4.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/ol@10.2.1/dist/ol.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { layers: [], layer: null, clicked: null };
+// Views with north up at their central meridian: [west, south, east, north] in degrees.
+// Alaska's meridian is that of EPSG:5936.
+const REGIONS = {
+  alaska: { meridian: -150, box: [-170, 54, -130, 71.5] },
+  canada: { meridian: -80, box: [-100, 73, -60, 84] },
+  svalbard: { meridian: 20, box: [8, 76, 34, 81] },
+  arctic: { meridian: -30, box: null },
+};
+let gridExtent, gridMeridian = -30;
+let map, dataLayer, dataSource, marker;
+const OUTLINE_COLOURS = { complexes: "#111111", glaciers: "#c2185b" };
+
+function setStatus(text, isError = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", isError);
+}
+
+function fmt(value) {
+  if (value === null || value === undefined || !isFinite(value)) return "–";
+  const a = Math.abs(value);
+  if (a !== 0 && (a >= 1e5 || a < 1e-2)) return value.toExponential(2);
+  return value.toFixed(a >= 100 ? 1 : 2);
+}
+
+// The date sent to the server: the day itself, or the first of the month for monthly fields.
+function selectedDate() {
+  const value = $("date").value;
+  if (!value || state.layer.frequency === "static") return null;
+  return state.layer.frequency === "monthly" ? value + "-01" : value;
+}
+
+function selection() {
+  const params = { frequency: state.layer.frequency, variable: state.layer.variable };
+  const date = selectedDate();
+  if (date) params.date = date;
+  if (state.layer.levels.length) params.level = $("level").value;
+  return params;
+}
+
+function onLayerChange() {
+  state.layer = state.layers.find((l) => l.id === $("layer").value);
+  const layer = state.layer;
+  $("levelBox").style.display = layer.levels.length ? "" : "none";
+  const keep = $("level").value;
+  $("level").innerHTML = layer.levels.map((p) => `<option>${p}</option>`).join("");
+  if (layer.levels.map(String).includes(keep)) $("level").value = keep;
+  $("dateBox").style.display = layer.frequency === "static" ? "none" : "";
+  const monthly = layer.frequency === "monthly";
+  const previous = $("date").value;
+  $("date").type = monthly ? "month" : "date";
+  if (layer.frequency !== "static") {
+    const year = previous ? Number(previous.slice(0, 4)) : null;
+    if (previous && layer.years.includes(year)) {
+      $("date").value = monthly ? previous.slice(0, 7) : (previous.length === 7 ? previous + "-15" : previous);
+    } else {
+      const last = layer.years[layer.years.length - 1];
+      $("date").value = monthly ? `${last}-07` : `${last}-07-15`;
+    }
+  }
+  $("colormap").value = layer.colormap;
+  refresh();
+}
+
+function step(direction) {
+  const value = $("date").value;
+  if (!value) return;
+  if (state.layer.frequency === "monthly") {
+    const d = new Date(Date.UTC(Number(value.slice(0, 4)), Number(value.slice(5, 7)) - 1 + direction, 1));
+    $("date").value = d.toISOString().slice(0, 7);
+  } else {
+    const d = new Date(value + "T00:00:00Z");
+    d.setUTCDate(d.getUTCDate() + direction);
+    $("date").value = d.toISOString().slice(0, 10);
+  }
+  refresh();
+}
+
+// Turn the map so the region's central meridian points up, and fit the region.
+function showRegion() {
+  const region = REGIONS[$("region").value];
+  const view = map.getView();
+  view.setRotation((region.meridian - gridMeridian) * Math.PI / 180);
+  if (!region.box) { view.fit(gridExtent); return; }
+  const [west, south, east, north] = region.box;
+  const ring = [];
+  for (let i = 0; i <= 20; i++) ring.push([west + (east - west) * i / 20, south]);
+  for (let i = 0; i <= 20; i++) ring.push([east - (east - west) * i / 20, north]);
+  ring.push(ring[0]);
+  view.fit(new ol.geom.Polygon([ring]).transform("EPSG:4326", "CARRA2"), { padding: [20, 20, 20, 20] });
+}
+
+let request = 0;
+async function refresh() {
+  const mine = ++request;
+  const params = selection();
+  setStatus("Reading the field… a first look at an area and period can take a while.");
+  let info;
+  try {
+    const bbox = map.getView().calculateExtent(map.getSize()).join(",");
+    const response = await fetch("/api/field?" + new URLSearchParams({ ...params, bbox }));
+    info = await response.json();
+    if (!response.ok) throw new Error(info.error || response.statusText);
+  } catch (error) {
+    if (mine !== request) return;
+    dataLayer.setVisible(false);
+    setStatus(error.message, true);
+    return;
+  }
+  if (mine !== request) return;  // a newer selection has taken over
+  if ($("auto").checked) {
+    $("vmin").value = Number(info.vmin.toPrecision(4));
+    $("vmax").value = Number(info.vmax.toPrecision(4));
+  }
+  const colormap = $("colormap").value;
+  $("ramp").src = "/api/colorbar?colormap=" + encodeURIComponent(colormap);
+  $("lmin").textContent = fmt(Number($("vmin").value));
+  $("lmax").textContent = fmt(Number($("vmax").value));
+  $("lunits").textContent = info.units || "";
+  dataSource.updateParams({ ...params, vmin: $("vmin").value, vmax: $("vmax").value, colormap });
+  dataLayer.setVisible(true);
+  const shown = info.time ? info.time.replace("T", " ").slice(0, 16) + " UTC" : "static field";
+  setStatus(`${state.layer.long_name}${params.level ? " at " + params.level + " hPa" : ""}: ${shown}`);
+  if (state.clicked) loadSeries();
+}
+
+async function loadSeries() {
+  const layer = state.layer;
+  if (layer.frequency === "static") { $("chart").style.display = "none"; return; }
+  const params = selection();
+  delete params.date;
+  const year = $("date").value.slice(0, 4);
+  // A year of daily values, or everything there is of a monthly field.
+  params.start = layer.frequency === "daily" ? `${year}-01-01` : layer.time_start.slice(0, 10);
+  params.end = layer.frequency === "daily" ? `${year}-12-31` : layer.time_end.slice(0, 10);
+  [params.x, params.y] = state.clicked;
+  $("chart").style.display = "block";
+  $("ctitle").textContent = "Reading…";
+  $("cwhere").textContent = "";
+  $("readout").textContent = "";
+  $("plot").innerHTML = "";
+  try {
+    const response = await fetch("/api/point?" + new URLSearchParams(params));
+    const series = await response.json();
+    if (!response.ok) throw new Error(series.error || response.statusText);
+    drawSeries(series, layer, params);
+  } catch (error) {
+    $("ctitle").textContent = error.message;
+  }
+}
+
+function drawSeries(series, layer, params) {
+  const level = params.level ? ` at ${params.level} hPa` : "";
+  $("ctitle").textContent = `${layer.long_name}${level} (${series.units || ""})`;
+  const lon = series.longitude > 180 ? series.longitude - 360 : series.longitude;
+  $("cwhere").textContent = series.latitude === null ? "" :
+    `${series.latitude.toFixed(3)}°N, ${lon.toFixed(3)}°E · ${params.start} to ${params.end}`;
+  const svg = $("plot"), W = 1000, H = 170, left = 60, right = 10, top = 8, bottom = 22;
+  const points = series.values.map((v, i) => [new Date(series.times[i] + "Z").getTime(), v]).filter((p) => p[1] !== null);
+  if (!points.length) { svg.innerHTML = `<text x="${left}" y="60">No values at this cell.</text>`; return; }
+  const t0 = points[0][0], t1 = points[points.length - 1][0] || t0 + 1;
+  let lo = Math.min(...points.map((p) => p[1])), hi = Math.max(...points.map((p) => p[1]));
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const X = (t) => left + (W - left - right) * (t1 === t0 ? 0.5 : (t - t0) / (t1 - t0));
+  const Y = (v) => top + (H - top - bottom) * (1 - (v - lo) / (hi - lo));
+  const path = points.map((p, i) => `${i ? "L" : "M"}${X(p[0]).toFixed(1)} ${Y(p[1]).toFixed(1)}`).join("");
+  const day = (t) => new Date(t).toISOString().slice(0, 10);
+  svg.innerHTML = `
+    <line class="axis" x1="${left}" y1="${top}" x2="${left}" y2="${H - bottom}"/>
+    <line class="axis" x1="${left}" y1="${H - bottom}" x2="${W - right}" y2="${H - bottom}"/>
+    <text x="${left - 6}" y="${top + 9}" text-anchor="end">${fmt(hi)}</text>
+    <text x="${left - 6}" y="${(top + H - bottom) / 2 + 4}" text-anchor="end">${fmt((lo + hi) / 2)}</text>
+    <text x="${left - 6}" y="${H - bottom}" text-anchor="end">${fmt(lo)}</text>
+    <text x="${left}" y="${H - 6}">${day(t0)}</text>
+    <text x="${W - right}" y="${H - 6}" text-anchor="end">${day(t1)}</text>
+    <path class="series" d="${path}" vector-effect="non-scaling-stroke"/>
+    <line class="cursor" id="cursor" x1="0" x2="0" y1="${top}" y2="${H - bottom}" visibility="hidden"/>`;
+  svg.onmousemove = (event) => {
+    const box = svg.getBoundingClientRect();
+    const t = t0 + (t1 - t0) * ((event.clientX - box.left) / box.width * W - left) / (W - left - right);
+    let best = points[0];
+    for (const p of points) if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
+    const cursor = $("cursor");
+    cursor.setAttribute("x1", X(best[0])); cursor.setAttribute("x2", X(best[0]));
+    cursor.setAttribute("visibility", "visible");
+    $("readout").textContent = `${day(best[0])}: ${fmt(best[1])}`;
+  };
+}
+
+async function start() {
+  const catalog = await (await fetch("/api/catalog")).json();
+  state.layers = catalog.layers;
+  if (!catalog.layers.length) { setStatus("The catalog holds no files yet. Run `s4f-db ingest` first.", true); return; }
+
+  proj4.defs("CARRA2", catalog.proj);
+  ol.proj.proj4.register(proj4);
+  const projection = ol.proj.get("CARRA2");
+  projection.setExtent(catalog.extent);
+
+  const groups = {};
+  for (const layer of catalog.layers) {
+    const group = `${layer.frequency}, ${layer.level_type === "pressure" ? "pressure levels" : "single level"}`;
+    (groups[group] ||= []).push(layer);
+  }
+  $("layer").innerHTML = Object.entries(groups).map(([group, layers]) =>
+    `<optgroup label="${group}">` + layers.map((l) =>
+      `<option value="${l.id}">${l.long_name} (${l.variable})</option>`).join("") + "</optgroup>").join("");
+
+  const base = new ol.layer.Tile({ source: new ol.source.OSM(), opacity: 0.6 });
+  dataSource = new ol.source.ImageWMS({ url: "/api/render", params: {}, ratio: 1, hidpi: false, projection });
+  dataLayer = new ol.layer.Image({ source: dataSource, opacity: 0.85, visible: false });
+  dataSource.on("imageloaderror", () => setStatus("The map image could not be drawn.", true));
+
+  // One layer per imported outline set, each with its own switch. The server sends the part of
+  // the outlines inside the box asked for, at a detail that suits its width, so each set is
+  // fetched again whenever the view leaves that box or zooms well into it.
+  const outlineLayers = (catalog.outlines || []).map(({ kind, label }) => {
+    const colour = OUTLINE_COLOURS[kind] || "#111111";
+    const source = new ol.source.Vector();
+    const entry = { kind, source, extent: null, resolution: Infinity, request: 0 };
+    entry.layer = new ol.layer.Vector({
+      source,
+      visible: false,
+      style: new ol.style.Style({ stroke: new ol.style.Stroke({ color: colour, width: kind === "complexes" ? 1.6 : 1 }) }),
+    });
+    entry.load = async () => {
+      if (!entry.layer.getVisible()) return;
+      const view = map.getView(), resolution = view.getResolution();
+      const seen = view.calculateExtent(map.getSize());
+      if (entry.extent && ol.extent.containsExtent(entry.extent, seen) && resolution > entry.resolution / 3) return;
+      const extent = ol.extent.buffer(seen, ol.extent.getWidth(seen) * 0.25);
+      const request = ++entry.request;
+      try {
+        const response = await fetch(`/api/outlines?kind=${kind}&bbox=${extent.map(Math.round).join(",")}`);
+        if (!response.ok) throw new Error((await response.json()).error || response.statusText);
+        const features = new ol.format.GeoJSON().readFeatures(await response.json());
+        if (request !== entry.request) return;   // a newer view has been asked for meanwhile
+        source.clear(true);
+        source.addFeatures(features);
+        entry.extent = extent;
+        entry.resolution = resolution;
+      } catch (error) { setStatus(`${label}: ${error.message}`, true); }
+    };
+    const row = document.createElement("label");
+    row.className = "check";
+    row.style.marginTop = "6px";
+    row.innerHTML = `<input type="checkbox"> <span style="display:inline-block;width:14px;border-top:2px solid ${colour};margin-right:4px;vertical-align:middle"></span>${label}`;
+    row.firstChild.onchange = (event) => { entry.layer.setVisible(event.target.checked); entry.load(); };
+    $("outlineChecks").appendChild(row);
+    return entry;
+  });
+  if (!outlineLayers.length) {
+    $("outlineChecks").innerHTML = '<div class="sub" style="margin-top:6px">No glacier outlines imported (<code>s4f-db outlines</code>).</div>';
+  }
+  marker = new ol.Feature();
+  const markerLayer = new ol.layer.Vector({
+    source: new ol.source.Vector({ features: [marker] }),
+    style: new ol.style.Style({ image: new ol.style.Circle({
+      radius: 6, stroke: new ol.style.Stroke({ color: "#fff", width: 2 }), fill: new ol.style.Fill({ color: "#d1242f" }) }) }),
+  });
+
+  map = new ol.Map({
+    target: "map",
+    layers: [base, dataLayer, ...outlineLayers.map((o) => o.layer).reverse(), markerLayer],
+    view: new ol.View({ projection, center: ol.extent.getCenter(catalog.extent), zoom: 1 }),
+  });
+  gridExtent = catalog.extent;
+  gridMeridian = Number((catalog.proj.match(/\+lon_0=(-?[\d.]+)/) || [0, -30])[1]);
+  showRegion();
+  map.addControl(new ol.control.ScaleLine());
+
+  map.on("singleclick", (event) => {
+    if (!ol.extent.containsCoordinate(catalog.extent, event.coordinate)) return;
+    state.clicked = event.coordinate;
+    marker.setGeometry(new ol.geom.Point(event.coordinate));
+    loadSeries();
+  });
+  map.on("moveend", () => outlineLayers.forEach((entry) => entry.load()));
+  map.on("pointermove", (event) => {
+    const mine = outlineLayers.map((o) => o.layer);
+    const hit = map.forEachFeatureAtPixel(event.pixel,
+      (f) => [f.get("rgi_id"), f.get("glac_name")].filter(Boolean).join("  "),
+      { layerFilter: (l) => mine.includes(l), hitTolerance: 3 });
+    map.getTargetElement().title = hit || "";
+  });
+
+  $("region").onchange = () => { showRegion(); refresh(); };
+  $("layer").onchange = onLayerChange;
+  $("level").onchange = refresh;
+  $("date").onchange = refresh;
+  $("colormap").onchange = refresh;
+  $("prev").onclick = () => step(-1);
+  $("next").onclick = () => step(1);
+  $("auto").onchange = refresh;
+  for (const id of ["vmin", "vmax"]) $(id).onchange = () => { $("auto").checked = false; refresh(); };
+  $("opacity").oninput = () => dataLayer.setOpacity(Number($("opacity").value));
+  $("basemap").onchange = () => base.setVisible($("basemap").checked);
+  $("cclose").onclick = () => { $("chart").style.display = "none"; state.clicked = null; marker.setGeometry(null); };
+
+  onLayerChange();
+}
+
+start().catch((error) => setStatus(error.message, true));
+</script>
+</body>
+</html>

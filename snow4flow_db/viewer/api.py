@@ -1,0 +1,621 @@
+"""
+Web service behind the viewer.
+
+Everything is drawn in CARRA2's own projection, so a map image is a crop of
+the native grid, never a reprojection. Only the storage chunks a view touches
+are read, and they are kept in memory, so panning, zooming and stepping to a
+neighbouring day mostly re-crop what is already there.
+
+Endpoints
+---------
+``/api/catalog``   layers (variable x frequency), their levels and time span, the grid.
+``/api/field``     the time step actually shown for a date, and its value range.
+``/api/render``    PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters).
+``/api/point``     time series at a point.
+``/api/outlines``  glacier complex or glacier outlines in a bounding box, as GeoJSON in the map projection.
+``/api/colorbar``  PNG strip of a colour map, for the legend.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import threading
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from snow4flow_db.catalog import Catalog
+from snow4flow_db.drivers import carra2
+from snow4flow_db.outlines import Outlines, outlines_dir
+
+logger = logging.getLogger(__name__)
+
+STATIC = Path(__file__).parent / "static"
+
+#: Storage chunks kept in memory. One is about forty days of a 319 x 319 cell tile, 17 MB; the
+#: whole grid at one time is 81 of them.
+CACHE_SIZE = int(os.environ.get("S4F_VIEWER_CACHE", "160"))
+
+#: Lazily opened variables kept.
+OPEN_SIZE = 12
+
+#: How far the shown time step may be from the requested date.
+TOLERANCE = {"daily": pd.Timedelta(hours=36), "monthly": pd.Timedelta(days=20)}
+
+#: Largest image side served, pixels.
+MAX_PIXELS = 4096
+
+#: Default colour map per variable; anything else gets ``viridis``.
+COLORMAPS = {
+    "t": "RdYlBu_r",
+    "t2m": "RdYlBu_r",
+    "z": "viridis",
+    "orog": "terrain",
+    "tp": "Blues",
+    "tsnowp": "Blues",
+    "sd": "PuBu",
+    "sde": "PuBu",
+    "sitd": "PuBu",
+    "ssr": "inferno",
+    "ssrd": "inferno",
+}
+
+
+def _chunk_around(sizes: tuple[int, ...], first: int, last: int) -> tuple[int, int]:
+    """
+    Widen an index range to the chunk boundaries around it.
+
+    Parameters
+    ----------
+    sizes : tuple of int
+        Chunk sizes along an axis.
+    first, last : int
+        Indices to cover, inclusive.
+
+    Returns
+    -------
+    tuple of int
+        Start and stop of the chunks covering them.
+    """
+    edges = np.concatenate([[0], np.cumsum(sizes)])
+    return int(edges[edges <= first].max()), int(edges[edges > last].min())
+
+
+def _tiles(sizes: tuple[int, ...], first: int, last: int) -> list[tuple[int, int]]:
+    """
+    List the chunks covering an index range.
+
+    Parameters
+    ----------
+    sizes : tuple of int
+        Chunk sizes along an axis.
+    first, last : int
+        Indices to cover, inclusive.
+
+    Returns
+    -------
+    list of tuple
+        ``(start, stop)`` of each chunk, in order.
+    """
+    edges = np.concatenate([[0], np.cumsum(sizes)])
+    return [(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:]) if b > first and a <= last]
+
+
+class NotAvailable(LookupError):
+    """What was asked for is not in the catalog."""
+
+
+class Viewer:
+    """
+    Reads and renders catalogued fields.
+
+    Parameters
+    ----------
+    db : str or pathlib.Path, optional
+        Catalog file; the default location if omitted.
+    """
+
+    def __init__(self, db: str | Path | None = None):
+        self.db = db
+        self.outlines = Outlines(outlines_dir(db))
+        self._tiles: OrderedDict[tuple, np.ndarray] = OrderedDict()
+        self._opened: OrderedDict[tuple, xr.DataArray] = OrderedDict()
+        self._lock = threading.Lock()
+        self._reading = threading.Lock()
+
+    # -- catalog -------------------------------------------------------------
+
+    def _assets(self, **filters: Any) -> list[dict[str, Any]]:
+        """
+        Query the catalog for CARRA2 files that are not tied to a region.
+
+        Parameters
+        ----------
+        **filters
+            Passed to :meth:`Catalog.select_assets`.
+
+        Returns
+        -------
+        list of dict
+            Asset records on the grid most files share.
+        """
+        # A connection per call: sqlite connections must not cross threads.
+        with Catalog(self.db, readonly=True) as catalog:
+            assets = catalog.select_assets(dataset=carra2.NAME, **filters)
+        if not assets:
+            return []
+        shapes = [a["grid_shape"] for a in assets]
+        common = max(set(shapes), key=shapes.count)
+        return [a for a in assets if a["grid_shape"] == common]
+
+    def catalog(self) -> dict[str, Any]:
+        """
+        Describe what can be shown.
+
+        Returns
+        -------
+        dict
+            ``layers`` (one per frequency and variable), the map ``proj`` string,
+            the grid ``extent`` (outer cell edges) and the imported ``outlines``.
+        """
+        with Catalog(self.db, readonly=True) as catalog:
+            described = {(v["name"], v["level_type"]): v for v in catalog.variables(carra2.NAME)}
+        layers: dict[tuple, dict[str, Any]] = {}
+        assets = self._assets()
+        for asset in assets:
+            for name in asset["variables"]:
+                key = (asset["frequency"], name, asset["level_type"])
+                info = described.get((name, asset["level_type"]), {})
+                layer = layers.setdefault(
+                    key,
+                    {
+                        "id": ":".join(key),
+                        "frequency": asset["frequency"],
+                        "variable": name,
+                        "level_type": asset["level_type"],
+                        "source_name": info.get("source_name"),
+                        "long_name": info.get("long_name") or name,
+                        "units": info.get("units"),
+                        "colormap": COLORMAPS.get(name, "viridis"),
+                        "levels": set(),
+                        "years": set(),
+                        "time_start": asset["time_start"],
+                        "time_end": asset["time_end"],
+                    },
+                )
+                layer["levels"].update(asset["levels"] or [])
+                if asset["year"] is not None:
+                    layer["years"].add(asset["year"])
+                layer["time_start"] = min(layer["time_start"] or "", asset["time_start"] or "") or None
+                layer["time_end"] = max(layer["time_end"] or "", asset["time_end"] or "") or None
+        order = {"daily": 0, "monthly": 1, "static": 2}
+        out = []
+        for key in sorted(layers, key=lambda k: (order.get(k[0], 3), k[2], k[1])):
+            layer = layers[key]
+            layer["levels"] = sorted(layer["levels"], reverse=True)
+            layer["years"] = sorted(layer["years"])
+            out.append(layer)
+        extent = None
+        if assets:
+            x, y = self._axes(assets[0])
+            half = carra2.GRID_SPACING / 2
+            extent = [float(x[0] - half), float(y[0] - half), float(x[-1] + half), float(y[-1] + half)]
+        return {
+            "layers": out,
+            "proj": carra2.PROJ,
+            "extent": extent,
+            "spacing": carra2.GRID_SPACING,
+            "outlines": self.outlines.available(),
+        }
+
+    @staticmethod
+    def _axes(asset: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Return the projected axes of a file's grid.
+
+        Parameters
+        ----------
+        asset : dict
+            An asset record.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            ``x`` and ``y``, metres.
+        """
+        if asset["grid_shape"] == f"{carra2.GRID_SIZE}x{carra2.GRID_SIZE}":
+            # The full grid is known; opening a file on a busy share just for its axes costs seconds.
+            axis = carra2.GRID_ORIGIN + carra2.GRID_SPACING * np.arange(carra2.GRID_SIZE)
+            return axis, axis
+        ds = carra2.open_assets([asset])
+        return ds["x"].values, ds["y"].values
+
+    # -- fields --------------------------------------------------------------
+
+    def _dataarray(self, frequency: str, variable: str, start: pd.Timestamp, end: pd.Timestamp) -> xr.DataArray:
+        """
+        Open a variable lazily over a time window.
+
+        Opening a multi-gigabyte file on a network share takes seconds, so
+        opened variables are kept and reused.
+
+        Parameters
+        ----------
+        frequency : str
+            ``"daily"``, ``"monthly"`` or ``"static"``.
+        variable : str
+            Variable name as in the files.
+        start, end : pandas.Timestamp
+            Window; ignored for static fields.
+
+        Returns
+        -------
+        xarray.DataArray
+            Dask-backed.
+        """
+        window = None if frequency == "static" else (start.isoformat(), end.isoformat())
+        assets = self._assets(variable=variable, frequency=frequency, time=window)
+        assets = [a for a in assets if variable in a["variables"]]
+        if not assets:
+            raise NotAvailable(f"no {frequency} {variable} files cover {start.date()} to {end.date()}")
+        key = (variable, *sorted(a["path"] for a in assets))
+        with self._lock:
+            if key in self._opened:
+                self._opened.move_to_end(key)
+                return self._opened[key]
+        da = carra2.open_assets(assets, [variable])[variable]
+        with self._lock:
+            self._opened[key] = da
+            while len(self._opened) > OPEN_SIZE:
+                self._opened.popitem(last=False)
+        return da
+
+    def field(
+        self,
+        frequency: str,
+        variable: str,
+        date: str | None,
+        level: float | None,
+        bbox: tuple[float, float, float, float] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Read the part of one field that covers a bounding box.
+
+        The files are read a storage chunk at a time, and only the chunks the
+        box touches. A chunk holds some forty days (or three months) of a
+        319 x 319 cell tile; all of it is kept, so neighbouring time steps of
+        an area already seen cost nothing.
+
+        Parameters
+        ----------
+        frequency : str
+            ``"daily"``, ``"monthly"`` or ``"static"``.
+        variable : str
+            Variable name as in the files.
+        date : str or None
+            ISO date; the nearest time step within the frequency's tolerance is used.
+        level : float or None
+            Pressure level, hPa, for pressure-level variables.
+        bbox : tuple of float, optional
+            ``xmin, ymin, xmax, ymax`` in the map projection; the whole grid by default.
+
+        Returns
+        -------
+        dict
+            ``values`` (2-D, ``y`` ascending) over the chunks touched, their ``x`` and ``y``,
+            ``time`` (ISO, of the step shown; None for a static field) and ``units``.
+        """
+        wanted = pd.Timestamp(date) if date else pd.Timestamp("2000-01-01")
+        tolerance = TOLERANCE.get(frequency, pd.Timedelta(0))
+        da = self._dataarray(frequency, variable, wanted - tolerance, wanted + tolerance)
+        if "pressure_level" in da.dims:
+            if level is None or level not in da["pressure_level"].values:
+                have = ", ".join(f"{p:g}" for p in da["pressure_level"].values)
+                raise NotAvailable(f"{variable} has no level {level}; levels on {wanted.date()}: {have}")
+            da = da.sel(pressure_level=level)
+
+        shown, steps, offset = None, slice(None), None
+        if "time" in da.dims:
+            times = da.indexes["time"]
+            index = int(times.get_indexer([wanted], method="nearest")[0])
+            shown = times[index]
+            if abs(shown - wanted) > tolerance:
+                raise NotAvailable(f"no {frequency} {variable} within {tolerance} of {wanted.date()}")
+            first, last = _chunk_around(da.chunks[da.get_axis_num("time")], index, index)
+            steps, offset = slice(first, last), index - first
+
+        x, y = da["x"].values, da["y"].values
+        xmin, ymin, xmax, ymax = bbox or (x[0], y[0], x[-1], y[-1])
+        half = abs(x[1] - x[0]) / 2
+        columns = np.flatnonzero((x >= xmin - half) & (x <= xmax + half))
+        rows = np.flatnonzero((y >= ymin - half) & (y <= ymax + half))
+        if not columns.size or not rows.size:  # the box misses the grid: nothing to draw
+            return {"values": np.full((1, 1), np.nan, "float32"), "x": x[:1], "y": y[:1], "time": None, "units": None}
+        y_tiles = _tiles(da.chunks[da.get_axis_num("y")], rows[0], rows[-1])
+        x_tiles = _tiles(da.chunks[da.get_axis_num("x")], columns[0], columns[-1])
+
+        # A chunk is named by what it holds, not by the step asked for: every day in it finds it again.
+        begins = times[steps.start].isoformat() if shown is not None else None
+        stamp = (frequency, variable, level, begins, (steps.stop - steps.start) if shown is not None else None)
+        with (
+            self._reading
+        ):  # HDF5 reads one thing at a time anyway; this also keeps two requests from reading the same tile
+            keys = {(ty, tx): (*stamp, *ty, *tx) for ty in y_tiles for tx in x_tiles}
+            missing = [(ty, tx) for (ty, tx), key in keys.items() if key not in self._tiles]
+            if missing:
+                parts = [
+                    da.isel({"time": steps} if offset is not None else {}).isel(y=slice(*ty), x=slice(*tx)).data
+                    for ty, tx in missing
+                ]
+                import dask  # pylint: disable=import-outside-toplevel
+
+                for (ty, tx), block in zip(missing, dask.compute(*parts)):
+                    self._tiles[keys[(ty, tx)]] = np.asarray(block, dtype="float32")
+            for key in keys.values():
+                self._tiles.move_to_end(key)
+            pick = (lambda block: block[offset]) if offset is not None else (lambda block: block)
+            values = np.block([[pick(self._tiles[keys[(ty, tx)]]) for tx in x_tiles] for ty in y_tiles])
+            while len(self._tiles) > CACHE_SIZE:
+                self._tiles.popitem(last=False)
+        return {
+            "values": values,
+            "x": x[x_tiles[0][0] : x_tiles[-1][1]],
+            "y": y[y_tiles[0][0] : y_tiles[-1][1]],
+            "time": shown.isoformat() if shown is not None else None,
+            "units": da.attrs.get("units"),
+        }
+
+    @staticmethod
+    def value_range(
+        field: dict[str, Any], bbox: tuple[float, float, float, float] | None = None
+    ) -> tuple[float, float]:
+        """
+        Return the value range to colour a field with.
+
+        Parameters
+        ----------
+        field : dict
+            Output of :meth:`field`.
+        bbox : tuple of float, optional
+            Only consider the cells inside this box.
+
+        Returns
+        -------
+        tuple of float
+            The 2nd and 98th percentile of the values.
+        """
+        values = field["values"]
+        if bbox is not None:
+            inside_x = (field["x"] >= bbox[0]) & (field["x"] <= bbox[2])
+            inside_y = (field["y"] >= bbox[1]) & (field["y"] <= bbox[3])
+            if inside_x.any() and inside_y.any():
+                values = values[np.ix_(inside_y, inside_x)]
+        finite = values[np.isfinite(values)]
+        vmin, vmax = np.percentile(finite, [2, 98]) if finite.size else (0.0, 1.0)
+        return float(vmin), float(vmax if vmax > vmin else vmin + 1.0)
+
+    def render(
+        self,
+        field: dict[str, Any],
+        bbox: tuple[float, float, float, float],
+        width: int,
+        height: int,
+        vmin: float,
+        vmax: float,
+        colormap: str,
+    ) -> bytes:
+        """
+        Draw a field over a bounding box.
+
+        Parameters
+        ----------
+        field : dict
+            Output of :meth:`field`.
+        bbox : tuple of float
+            ``xmin, ymin, xmax, ymax`` in the map projection.
+        width, height : int
+            Image size, pixels.
+        vmin, vmax : float
+            Values at the ends of the colour map.
+        colormap : str
+            Matplotlib colour map name.
+
+        Returns
+        -------
+        bytes
+            A PNG; transparent outside the grid and where the field has no value.
+        """
+        import matplotlib  # pylint: disable=import-outside-toplevel
+        from PIL import Image  # pylint: disable=import-outside-toplevel
+
+        x, y, values = field["x"], field["y"], field["values"]
+        xmin, ymin, xmax, ymax = bbox
+        dx = dy = carra2.GRID_SPACING
+        # Projected coordinates of the pixel centres, top row first.
+        px = xmin + (np.arange(width) + 0.5) * (xmax - xmin) / width
+        py = ymax - (np.arange(height) + 0.5) * (ymax - ymin) / height
+        ix = np.rint((px - x[0]) / dx).astype(int)
+        iy = np.rint((py - y[0]) / dy).astype(int)
+        inside_x = (ix >= 0) & (ix < x.size)
+        inside_y = (iy >= 0) & (iy < y.size)
+        crop = values[np.clip(iy, 0, y.size - 1)[:, None], np.clip(ix, 0, x.size - 1)[None, :]]
+        rgba = matplotlib.colormaps[colormap]((crop - vmin) / (vmax - vmin), bytes=True)
+        visible = np.isfinite(crop) & inside_y[:, None] & inside_x[None, :]
+        rgba[..., 3] = np.where(visible, 255, 0)
+        buffer = io.BytesIO()
+        Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
+        return buffer.getvalue()
+
+    def point(
+        self, frequency: str, variable: str, x: float, y: float, level: float | None, start: str, end: str
+    ) -> dict[str, Any]:
+        """
+        Read the time series of the cell nearest a point.
+
+        Parameters
+        ----------
+        frequency : str
+            ``"daily"`` or ``"monthly"``.
+        variable : str
+            Variable name as in the files.
+        x, y : float
+            Point in the map projection, metres.
+        level : float or None
+            Pressure level, hPa.
+        start, end : str
+            ISO dates bounding the series.
+
+        Returns
+        -------
+        dict
+            ``times`` (ISO), ``values``, the cell's ``x``/``y``/``latitude``/``longitude``, and ``units``.
+        """
+        first, last = pd.Timestamp(start), pd.Timestamp(end) + pd.Timedelta(hours=23, minutes=59)
+        da = self._dataarray(frequency, variable, first, last)
+        # The cell's position comes from the projection: the files' 2-D coordinate arrays would be read whole.
+        da = da.drop_vars(["latitude", "longitude"], errors="ignore").sel(x=x, y=y, method="nearest")
+        if "pressure_level" in da.dims:
+            da = da.sel(pressure_level=level)
+        if "time" in da.dims:
+            da = da.sel(time=slice(first, last))
+        da = da.load()
+        values = np.atleast_1d(da.values).astype(float)
+        times = pd.DatetimeIndex(np.atleast_1d(da["time"].values)) if "time" in da.coords else pd.DatetimeIndex([])
+        from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+
+        longitude, latitude = Transformer.from_crs(carra2.PROJ, "EPSG:4326", always_xy=True).transform(
+            float(da["x"]), float(da["y"])
+        )
+        return {
+            "times": [t.isoformat() for t in times],
+            "values": [None if not np.isfinite(v) else round(float(v), 4) for v in values],
+            "x": float(da["x"]),
+            "y": float(da["y"]),
+            "latitude": latitude,
+            "longitude": longitude,
+            "units": da.attrs.get("units"),
+        }
+
+
+def create_app(db: str | Path | None = None) -> Starlette:
+    """
+    Build the web application.
+
+    Parameters
+    ----------
+    db : str or pathlib.Path, optional
+        Catalog file; the default location if omitted.
+
+    Returns
+    -------
+    starlette.applications.Starlette
+        The application: the API under ``/api`` and the map page at ``/``.
+    """
+    viewer = Viewer(db)
+
+    def param(request: Request, name: str, default: str | None = None) -> str | None:
+        # OpenLayers sends its WMS parameters in upper case.
+        query = request.query_params
+        return query.get(name, query.get(name.upper(), default))
+
+    def selection(request: Request) -> tuple[str, str, str | None, float | None]:
+        level = param(request, "level")
+        return (
+            param(request, "frequency", "daily"),
+            param(request, "variable"),
+            param(request, "date"),
+            float(level) if level not in (None, "") else None,
+        )
+
+    def guarded(handler):
+        def wrapped(request: Request) -> Response:
+            try:
+                return handler(request)
+            except NotAvailable as error:
+                return JSONResponse({"error": str(error)}, status_code=404)
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                return JSONResponse({"error": f"bad request: {error}"}, status_code=400)
+
+        return wrapped
+
+    def catalog(_: Request) -> Response:
+        return JSONResponse(viewer.catalog())
+
+    def box(request: Request) -> tuple[float, float, float, float] | None:
+        text = param(request, "bbox")
+        return tuple(float(v) for v in text.split(",")) if text else None  # type: ignore[return-value]
+
+    def field(request: Request) -> Response:
+        entry = viewer.field(*selection(request), box(request))
+        vmin, vmax = viewer.value_range(entry, box(request))
+        return JSONResponse({"time": entry["time"], "vmin": vmin, "vmax": vmax, "units": entry["units"]})
+
+    def render(request: Request) -> Response:
+        bbox = box(request)
+        if bbox is None:
+            raise ValueError("bbox is required")
+        entry = viewer.field(*selection(request), bbox)
+        width = min(int(param(request, "width", "512")), MAX_PIXELS)
+        height = min(int(param(request, "height", "512")), MAX_PIXELS)
+        fitted = viewer.value_range(entry, bbox) if not (param(request, "vmin") and param(request, "vmax")) else None
+        vmin = float(param(request, "vmin") or fitted[0])
+        vmax = float(param(request, "vmax") or fitted[1])
+        colormap = param(request, "colormap") or COLORMAPS.get(param(request, "variable"), "viridis")
+        png = viewer.render(entry, bbox, width, height, vmin, vmax, colormap)
+        return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
+
+    def point(request: Request) -> Response:
+        frequency, variable, _, level = selection(request)
+        series = viewer.point(
+            frequency,
+            variable,
+            float(param(request, "x")),
+            float(param(request, "y")),
+            level,
+            param(request, "start"),
+            param(request, "end"),
+        )
+        return JSONResponse(series)
+
+    def outlines(request: Request) -> Response:
+        bbox = tuple(float(v) for v in param(request, "bbox").split(","))
+        try:
+            return JSONResponse(viewer.outlines.select(param(request, "kind", "complexes"), bbox))
+        except FileNotFoundError as error:
+            return JSONResponse({"error": str(error)}, status_code=404)
+
+    def colorbar(request: Request) -> Response:
+        import matplotlib  # pylint: disable=import-outside-toplevel
+        from PIL import Image  # pylint: disable=import-outside-toplevel
+
+        ramp = matplotlib.colormaps[param(request, "colormap", "viridis")](np.linspace(0, 1, 256), bytes=True)
+        buffer = io.BytesIO()
+        Image.fromarray(np.repeat(ramp[None, :, :], 12, axis=0), "RGBA").save(buffer, "PNG")
+        return Response(buffer.getvalue(), media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+
+    def index(_: Request) -> Response:
+        return FileResponse(STATIC / "index.html")
+
+    return Starlette(
+        routes=[
+            Route("/", index),
+            Route("/api/catalog", guarded(catalog)),
+            Route("/api/field", guarded(field)),
+            Route("/api/render", guarded(render)),
+            Route("/api/point", guarded(point)),
+            Route("/api/outlines", guarded(outlines)),
+            Route("/api/colorbar", guarded(colorbar)),
+            Mount("/static", StaticFiles(directory=STATIC)),
+        ]
+    )

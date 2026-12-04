@@ -153,8 +153,13 @@ def test_monthly_files_get_their_own_folder(catalog, cache: Path, tmp_path: Path
     assert carra2_fetch.resolve_root(catalog, "monthly") == ("monthly", monthly, monthly / "carra2" / "monthly")
 
 
-def test_unknown_root_is_refused(catalog):
-    with pytest.raises(ValueError, match="unknown root"):
+def test_root_by_name_or_directory(catalog, cache: Path, tmp_path: Path):
+    assert carra2_fetch.resolve_root(catalog, "daily", "daily")[0] == "daily"
+    assert carra2_fetch.resolve_root(catalog, "daily", str(cache))[0] == "daily"
+    link = tmp_path / "link"
+    link.symlink_to(cache, target_is_directory=True)
+    assert carra2_fetch.resolve_root(catalog, "daily", f"{link}/")[:2] == ("daily", cache)
+    with pytest.raises(ValueError, match=r"unknown root 'nowhere'; known roots: daily \("):
         carra2_fetch.resolve_root(catalog, "daily", "nowhere")
 
 

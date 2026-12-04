@@ -1,0 +1,195 @@
+"""The viewer's web service, on the small synthetic grid."""
+
+import io
+from pathlib import Path
+
+import geopandas as gpd
+import numpy as np
+import pytest
+import shapely
+from PIL import Image
+from pyproj import Transformer
+from starlette.testclient import TestClient
+
+from snow4flow_db import Catalog
+from snow4flow_db.drivers import carra2
+from snow4flow_db.outlines import import_outlines, outlines_dir
+from snow4flow_db.viewer import api, create_app
+from snow4flow_db.viewer.api import _chunk_around, _tiles
+
+from .conftest import NX, NY
+
+
+@pytest.fixture
+def client(cache: Path, tmp_path: Path) -> TestClient:
+    db = tmp_path / "snow4flow.db"
+    with Catalog(db) as catalog:
+        carra2.ingest(catalog, cache)
+    return TestClient(create_app(db))
+
+
+def test_page_is_served(client):
+    response = client.get("/")
+    assert response.status_code == 200 and "Snow4Flow data" in response.text
+
+
+def test_catalog_lists_layers(client):
+    catalog = client.get("/api/catalog").json()
+    layers = {layer["id"]: layer for layer in catalog["layers"]}
+    assert list(layers) == ["daily:t:pressure", "monthly:tp:single", "static:orog:single"]
+    daily = layers["daily:t:pressure"]
+    assert daily["levels"] == [1000.0, 950.0, 700.0, 500.0] and daily["years"] == [2000, 2001]
+    assert (daily["source_name"], daily["units"], daily["colormap"]) == ("temperature", "K", "RdYlBu_r")
+    x0 = carra2.GRID_ORIGIN + 100 * carra2.GRID_SPACING
+    y0 = carra2.GRID_ORIGIN + 200 * carra2.GRID_SPACING
+    half = carra2.GRID_SPACING / 2
+    assert catalog["extent"] == [x0 - half, y0 - half, x0 + (NX - 1) * 2500 + half, y0 + (NY - 1) * 2500 + half]
+
+
+def test_field_reports_the_step_shown(client):
+    query = {"frequency": "daily", "variable": "t", "date": "2000-07-15", "level": 700}
+    info = client.get("/api/field", params=query).json()
+    assert info["time"] == "2000-07-15T00:00:00" and info["units"] == "K"
+    assert info["vmin"] == pytest.approx(701.0)
+    monthly = client.get("/api/field", params={"frequency": "monthly", "variable": "tp", "date": "1986-03-01"}).json()
+    assert monthly["time"] == "1986-03-01T00:00:00"
+    static = client.get("/api/field", params={"frequency": "static", "variable": "orog"}).json()
+    assert static["time"] is None
+
+
+def test_neighbouring_steps_are_kept(client, monkeypatch):
+    query = {"frequency": "daily", "variable": "t", "date": "2000-07-15", "level": 700}
+    client.get("/api/field", params=query)
+    # The whole chunk of days came with it: the next day needs no file at all.
+    monkeypatch.setattr(carra2, "open_assets", lambda *a, **k: pytest.fail("read the files again"))
+    following = client.get("/api/field", params={**query, "date": "2000-07-16"}).json()
+    assert following["time"] == "2000-07-16T00:00:00"
+
+
+def test_missing_data_is_a_404_with_a_reason(client):
+    gone = client.get("/api/field", params={"frequency": "daily", "variable": "t", "date": "1995-01-01", "level": 700})
+    assert gone.status_code == 404 and "no daily t files" in gone.json()["error"]
+    level = client.get("/api/field", params={"frequency": "daily", "variable": "t", "date": "2000-01-01", "level": 850})
+    assert level.status_code == 404 and "no level 850" in level.json()["error"]
+    # Only the first 40 days of 2001 exist for the second level split.
+    late = client.get("/api/field", params={"frequency": "daily", "variable": "t", "date": "2001-06-01", "level": 950})
+    assert late.status_code == 404
+    assert client.get("/api/render", params={"variable": "t", "date": "2000-01-01", "level": 700}).status_code == 400
+
+
+def test_render_draws_the_grid_and_leaves_the_rest_clear(client):
+    catalog = client.get("/api/catalog").json()
+    xmin, ymin, xmax, ymax = catalog["extent"]
+    width = xmax - xmin
+    # OpenLayers' WMS-style upper-case parameters; the box is the grid plus as much again to its east.
+    query = {
+        "frequency": "daily",
+        "variable": "t",
+        "date": "2000-07-15",
+        "level": 700,
+        "BBOX": f"{xmin},{ymin},{xmax + width},{ymax}",
+        "WIDTH": 40,
+        "HEIGHT": 16,
+        "vmin": 0,
+        "vmax": 1000,
+    }
+    response = client.get("/api/render", params=query)
+    assert response.headers["content-type"] == "image/png"
+    image = np.asarray(Image.open(io.BytesIO(response.content)))
+    assert image.shape == (16, 40, 4)
+    assert (image[:, :20, 3] == 255).all() and (image[:, 20:, 3] == 0).all()
+    assert len(np.unique(image[:, :20, :3].reshape(-1, 3), axis=0)) == 1  # a uniform field is one colour
+
+
+def test_point_series(client):
+    catalog = client.get("/api/catalog").json()
+    xmin, ymin, _, _ = catalog["extent"]
+    query = {
+        "frequency": "daily",
+        "variable": "t",
+        "level": 1000,
+        "x": xmin + 2600,  # second cell
+        "y": ymin + 100,
+        "start": "2000-12-30",
+        "end": "2001-01-02",
+    }
+    series = client.get("/api/point", params=query).json()
+    assert series["times"] == [f"{d}T00:00:00" for d in ("2000-12-30", "2000-12-31", "2001-01-01", "2001-01-02")]
+    assert series["values"] == [1001.0] * 4
+    assert series["x"] == xmin + 1250 + 2500 and 40 < series["latitude"] < 90
+
+
+def test_outlines_are_imported_and_served_by_view(client, tmp_path):
+    assert client.get("/api/catalog").json()["outlines"] == []
+    assert client.get("/api/outlines", params={"kind": "glaciers", "bbox": "0,0,1,1"}).status_code == 404
+    assert client.get("/api/outlines", params={"kind": "moraines", "bbox": "0,0,1,1"}).status_code == 400
+
+    # Two glaciers in geographic coordinates with a height, as the RGI files have them.
+    def square(lon, lat):
+        return shapely.Polygon(
+            [(lon, lat, 9.0), (lon + 0.2, lat, 9.0), (lon + 0.2, lat + 0.1, 9.0), (lon, lat + 0.1, 9.0)]
+        )
+
+    frame = gpd.GeoDataFrame(
+        {"rgi_id": ["RGI-G-1", "RGI-G-2"], "glac_name": ["Near", None], "area_km2": [5.0, 6.0], "utm_zone": [6, 33]},
+        geometry=[square(-150.0, 62.0), square(16.0, 78.0)],
+        crs="EPSG:4326",
+    )
+    source = tmp_path / "g.gpkg"
+    frame.to_file(source, driver="GPKG")
+    written = import_outlines("glaciers", source, outlines_dir(tmp_path / "snow4flow.db"))
+    assert written["features"] == 2 and written["path"].name == "glaciers.gpkg"
+    with pytest.raises(ValueError, match="unknown outline set"):
+        import_outlines("moraines", source, tmp_path / "elsewhere")
+
+    assert client.get("/api/catalog").json()["outlines"] == [{"kind": "glaciers", "label": "Glaciers (-G-)"}]
+    x, y = Transformer.from_crs("EPSG:4326", carra2.PROJ, always_xy=True).transform(-149.9, 62.05)
+    near = client.get("/api/outlines", params={"kind": "glaciers", "bbox": f"{x - 5e4},{y - 5e4},{x + 5e4},{y + 5e4}"})
+    (feature,) = near.json()["features"]
+    assert feature["properties"] == {"rgi_id": "RGI-G-1", "glac_name": "Near", "area_km2": 5.0}
+    ring = feature["geometry"]["coordinates"]
+    assert feature["geometry"]["type"] == "LineString" and len(ring) == 5
+    assert len(ring[0]) == 2 and abs(ring[0][0] - x) < 2e4  # two-dimensional, in the map projection
+    assert near.json()["tolerance"] == 50.0
+    # A box across the glacier gets only the part of the outline inside it.
+    part = client.get("/api/outlines", params={"kind": "glaciers", "bbox": f"{x - 5e4},{y - 5e4},{x},{y}"})
+    inside = np.array(part.json()["features"][0]["geometry"]["coordinates"], dtype=float).reshape(-1, 2)
+    assert inside[:, 0].max() <= x + 1 and inside[:, 1].max() <= y + 1  # whole metres
+    # A wide view takes the coarsest level, which leaves out what is too small to see.
+    far = client.get("/api/outlines", params={"kind": "glaciers", "bbox": f"{x - 6e6},{y - 6e6},{x + 6e6},{y + 6e6}"})
+    assert far.json()["tolerance"] == 5000.0
+    assert [f["properties"]["rgi_id"] for f in far.json()["features"]] == ["RGI-G-1"]
+
+
+def test_colorbar(client):
+    response = client.get("/api/colorbar", params={"colormap": "Blues"})
+    assert Image.open(io.BytesIO(response.content)).size == (256, 12)
+
+
+def test_chunk_arithmetic():
+    sizes = (319, 319, 319, 43)
+    assert _tiles(sizes, 0, 318) == [(0, 319)]
+    assert _tiles(sizes, 300, 640) == [(0, 319), (319, 638), (638, 957)]
+    assert _tiles(sizes, 990, 999) == [(957, 1000)]
+    assert _chunk_around((41, 41, 41), 41, 41) == (41, 82)
+
+
+def test_only_the_tiles_in_view_are_read(client, monkeypatch):
+    viewer_tiles = []
+    original = api.Viewer.field
+
+    def spy(self, *args, **kwargs):
+        entry = original(self, *args, **kwargs)
+        viewer_tiles.append(entry["values"].shape)
+        return entry
+
+    monkeypatch.setattr(api.Viewer, "field", spy)
+    extent = client.get("/api/catalog").json()["extent"]
+    query = {"frequency": "daily", "variable": "t", "date": "2000-07-15", "level": 700}
+    inside = client.get("/api/field", params={**query, "bbox": ",".join(map(str, extent))}).json()
+    assert inside["vmin"] == pytest.approx(701.0)
+    # A view that misses the grid reads nothing and draws nothing.
+    away = {**query, "bbox": "3000000,3000000,3100000,3100000", "width": 8, "height": 8}
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params=away).content)))
+    assert (image[..., 3] == 0).all()
+    assert viewer_tiles == [(NY, NX), (1, 1)]

@@ -17,16 +17,25 @@ dependencies = [
     "pyproj",
     "xarray",
     "dask",
+    "geopandas",
+    "matplotlib",
+    "pillow",
+    "pyogrio",
+    "starlette",
+    "uvicorn",
 ]
 
 [project.optional-dependencies]
-dev = ["black", "isort", "pytest"]
+dev = ["black", "httpx", "isort", "pytest"]
 
 [project.scripts]
 s4f-db = "snow4flow_db.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["snow4flow_db*"]
+
+[tool.setuptools.package-data]
+snow4flow_db = ["viewer/static/*"]
 
 [tool.setuptools_scm]
 fallback_version = "0.0.0"

@@ -13,6 +13,7 @@ import pandas as pd
 from snow4flow_db.catalog import Catalog, default_db_path
 from snow4flow_db.consolidate import consolidate
 from snow4flow_db.drivers import DRIVERS, carra2, carra2_fetch
+from snow4flow_db.outlines import KINDS, import_outlines, outlines_dir
 
 
 def _size(n_bytes: float) -> str:
@@ -317,6 +318,52 @@ def cmd_carra2_fetch(args: argparse.Namespace) -> int:
     return 1 if result["failed"] else 0
 
 
+def cmd_outlines(args: argparse.Namespace) -> int:
+    """
+    Import glacier outlines for the viewer.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments.
+
+    Returns
+    -------
+    int
+        Exit status.
+    """
+    source = Path(args.file).expanduser()
+    if not source.is_file():
+        print(f"{source} is not a file")
+        return 1
+    written = import_outlines(args.kind, source, outlines_dir(args.db))
+    print(f"{args.kind}: {written['features']} outlines, {written['size'] / 1e6:.0f} MB, in {written['path']}")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """
+    Run the browser viewer.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments.
+
+    Returns
+    -------
+    int
+        Exit status.
+    """
+    import uvicorn  # pylint: disable=import-outside-toplevel
+
+    from snow4flow_db.viewer import create_app  # pylint: disable=import-outside-toplevel
+
+    print(f"Snow4Flow viewer at http://{args.host}:{args.port}")
+    uvicorn.run(create_app(args.db), host=args.host, port=args.port, log_level="info" if args.verbose else "warning")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """
     Run the ``s4f-db`` command.
@@ -391,11 +438,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         sub.add_argument("--frequency", choices=["daily", "monthly", "static"], default=None)
         sub.add_argument("--level-type", choices=["single", "pressure"], default=None)
         sub.add_argument("--request", action="append", default=None, help="request name (repeatable); see `requests`")
-        sub.add_argument("--root", default=None, help="storage root to download into (default: where such files are)")
+        sub.add_argument(
+            "--root",
+            default=None,
+            help="storage root to download into, by name or directory (default: where such files are)",
+        )
         sub.add_argument("--max-workers", type=int, default=5, help="concurrent CDS jobs per request")
         sub.add_argument("--dry-run", action="store_true", help="show what would be downloaded and stop")
         sub.add_argument("--ignore-space", action="store_true", help="download even if the estimate exceeds free space")
         sub.set_defaults(run=cmd_carra2_fetch)
+
+    outlines = commands.add_parser("outlines", help="import glacier outlines for the viewer")
+    outlines.add_argument("kind", choices=list(KINDS), help="RGI -C- glacier complexes or -G- glaciers")
+    outlines.add_argument("file", help="vector file with an rgi_id column, e.g. s4f_c.fgb or s4f_g.gpkg")
+    outlines.set_defaults(run=cmd_outlines)
+
+    serve = commands.add_parser("serve", help="run the browser viewer")
+    serve.add_argument("--host", default="127.0.0.1", help="address to listen on")
+    serve.add_argument("--port", type=int, default=8765)
+    serve.set_defaults(run=cmd_serve)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(message)s")
