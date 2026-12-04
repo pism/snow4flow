@@ -12,12 +12,13 @@ from pyproj import Transformer
 from starlette.testclient import TestClient
 
 from snow4flow_db import Catalog
-from snow4flow_db.drivers import carra2
+from snow4flow_db.drivers import carra2, s4f_planning
 from snow4flow_db.outlines import import_outlines, outlines_dir
 from snow4flow_db.viewer import api, create_app
 from snow4flow_db.viewer.api import _chunk_around, _tiles
 
 from .conftest import NX, NY
+from .test_s4f_planning import REGION, write_product
 
 
 @pytest.fixture
@@ -247,3 +248,118 @@ def test_only_the_tiles_in_view_are_read(client, monkeypatch):
     image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params=away).content)))
     assert (image[..., 3] == 0).all()
     assert viewer_tiles == [(NY, NX), (1, 1)]
+
+
+def test_planning_rasters_are_layers_drawn_north_up(cache, tmp_path):
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "bed", 10.0)  # stored south-up: 10 in the south, 15 in the north
+    write_product(runs / "frank", "bed", 110.0, south_up=False)
+    write_product(runs / "frank", "dh", -3.0)
+    with Catalog(db) as catalog:
+        carra2.ingest(catalog, cache)
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
+    assert "daily:t:pressure" in layers and layers["daily:t:pressure"]["dataset"] == "carra2"
+    bed = layers[f"planning:{REGION}:maffezzoli:bed"]
+    assert (bed["dataset"], bed["region"], bed["product"], bed["crs"]) == (
+        "s4f_planning",
+        REGION,
+        "maffezzoli",
+        "EPSG:5936",
+    )
+    assert (bed["frequency"], bed["units"], bed["colormap"], bed["levels"]) == ("static", "m", "terrain", [])
+    assert -180 <= bed["center"][0] <= 180 and 40 < bed["center"][1] < 90
+
+    which = {"dataset": "s4f_planning", "region": REGION, "product": "maffezzoli", "variable": "bed"}
+    # The raster's own box (8 x 6 cells of 100 m) plus as much again to its east, in its own projection.
+    view = {"crs": "EPSG:5936", "bbox": "1000,2000,2600,2600"}
+    info = client.get("/api/field", params={**which, **view}).json()
+    assert info["time"] is None and info["units"] == "m" and 10.0 <= info["vmin"] < info["vmax"] <= 15.0
+
+    query = {**which, **view, "width": 16, "height": 6, "vmin": 10, "vmax": 15, "colormap": "Greys"}
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params=query).content)))
+    assert (image[:, :8, 3] == 255).all() and (image[:, 8:, 3] == 0).all()
+    # Greys runs white to black: the top (north) row holds the largest values, so it is the darkest.
+    assert image[0, 0, 0] < image[2, 0, 0] < image[5, 0, 0]
+    # The other product, stored north-up, comes out the same way round.
+    other = {**query, "product": "frank", "vmin": 110, "vmax": 115}
+    np.testing.assert_array_equal(
+        np.asarray(Image.open(io.BytesIO(client.get("/api/render", params=other).content))), image
+    )
+
+    # Warped into the whole-Arctic map's projection it still lands somewhere inside its box.
+    to_native = Transformer.from_crs("EPSG:5936", carra2.PROJ, always_xy=True)
+    x, y = to_native.transform(1400.0, 2300.0)
+    arctic = {
+        **which,
+        "crs": "CARRA2",
+        "bbox": f"{x - 1000},{y - 1000},{x + 1000},{y + 1000}",
+        "width": 40,
+        "height": 40,
+    }
+    warped = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params=arctic).content)))[..., 3] > 0
+    assert warped[20, 20] and not warped[0, 0] and 0.1 < warped.mean() < 0.4
+
+    point = client.get("/api/point", params={**which, "crs": "EPSG:5936", "x": 1050, "y": 2550}).json()
+    assert point["values"] == [15.0] and point["times"] == [] and 40 < point["latitude"] < 90
+    outside = client.get("/api/point", params={**which, "crs": "EPSG:5936", "x": 5000, "y": 2550}).json()
+    assert outside["values"] == [None]
+
+    signed = client.get("/api/field", params={**which, "product": "frank", "variable": "dh", **view}).json()
+    assert signed["vmin"] == -signed["vmax"]  # elevation change is coloured around zero
+    assert client.get("/api/render", params={**query, "product": "millan"}).status_code == 404
+    assert client.get("/api/render", params={**query, "crs": "EPSG:3857"}).status_code == 400
+
+
+def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeypatch):
+    """
+    ITS_LIVE speed mosaics show up as layers without being in the catalog; one that cannot be opened is left out.
+    """
+    import rasterio  # pylint: disable=import-outside-toplevel
+    from rasterio.transform import from_origin  # pylint: disable=import-outside-toplevel
+
+    from snow4flow_db.viewer import rasters  # pylint: disable=import-outside-toplevel
+
+    speed = np.full((40, 60), 250, dtype="int16")
+    speed[:, :10] = -32767
+    profile = {"driver": "GTiff", "width": 60, "height": 40, "count": 1, "dtype": "int16", "nodata": -32767}
+    with rasterio.open(
+        tmp_path / "speed_07.tif",
+        "w",
+        crs="EPSG:3413",
+        transform=from_origin(600_000.0, -900_000.0, 120.0, 120.0),
+        **profile,
+    ) as out:
+        out.write(speed, 1)
+    remote = {
+        "url": str(tmp_path / "speed_{region}.tif"),
+        "product": "v2.1",
+        "regions": {"01": "Alaska", "07": "Svalbard"},
+    }
+    monkeypatch.setattr(rasters, "REMOTE", remote)
+
+    db = tmp_path / "snow4flow.db"
+    with Catalog(db) as catalog:
+        carra2.ingest(catalog, cache)
+    client = TestClient(create_app(db))
+
+    layers = [layer for layer in client.get("/api/catalog").json()["layers"] if layer["dataset"] == "its_live"]
+    assert [layer["id"] for layer in layers] == ["its_live:07:v"]  # region 01 has no file
+    assert (layers[0]["frequency"], layers[0]["crs"], layers[0]["units"]) == ("static", "EPSG:3413", "m year^-1")
+
+    chosen = {"dataset": "its_live", "region": "07", "product": "v2.1", "variable": "v"}
+    info = client.get("/api/field", params=chosen).json()
+    assert info["vmin"] == info["vmax"] == 250.0 or info["vmin"] <= 250.0 <= info["vmax"]
+
+    view = {"bbox": "600000,-904800,607200,-900000", "crs": "EPSG:3413", "width": "60", "height": "40"}
+    image = client.get("/api/render", params={**chosen, **view})
+    assert image.status_code == 200
+    alpha = np.array(Image.open(io.BytesIO(image.content)).convert("RGBA"))[..., 3]
+    assert alpha[:, :8].max() == 0 and alpha[:, 12:].min() == 255  # nodata is clear
+
+    at = client.get("/api/point", params={**chosen, "x": "605000", "y": "-902000", "crs": "EPSG:3413"}).json()
+    assert at["values"] == [250.0]
+    assert client.get("/api/render", params={**chosen, **view, "region": "01"}).status_code == 404

@@ -9,7 +9,8 @@ neighbouring day mostly re-crop what is already there.
 
 Endpoints
 ---------
-``/api/catalog``   layers (variable x frequency), their levels and time span, the grid.
+``/api/catalog``   layers (CARRA2 variable x frequency; planning rasters per region and product; ITS_LIVE speeds),
+                   their levels and time span, the grid.
 ``/api/field``     the time step actually shown for a date, and its value range.
 ``/api/render``    PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters).
 ``/api/point``     time series at a point.
@@ -39,8 +40,10 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from snow4flow_db.catalog import Catalog
-from snow4flow_db.drivers import carra2
+from snow4flow_db.drivers import carra2, s4f_planning
 from snow4flow_db.outlines import Outlines, outlines_dir
+from snow4flow_db.viewer import rasters
+from snow4flow_db.viewer.rasters import NotAvailable, Rasters
 
 logger = logging.getLogger(__name__)
 
@@ -191,8 +194,58 @@ def native_box(
     return transformer.transform_bounds(*bbox, densify_pts=21)
 
 
-class NotAvailable(LookupError):
-    """What was asked for is not in the catalog."""
+def fitted_range(values: np.ndarray, signed: bool = False) -> tuple[float, float]:
+    """
+    Return the value range to colour a field with.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        The values in view.
+    signed : bool, default False
+        Centre the range on zero, for fields coloured around it.
+
+    Returns
+    -------
+    tuple of float
+        The 2nd and 98th percentile of the finite values.
+    """
+    finite = values[np.isfinite(values)]
+    vmin, vmax = np.percentile(finite, [2, 98]) if finite.size else (0.0, 1.0)
+    if signed:
+        vmax = max(abs(vmin), abs(vmax))
+        vmin = -vmax
+    return float(vmin), float(vmax if vmax > vmin else vmin + 1.0)
+
+
+def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, colormap: str) -> bytes:
+    """
+    Colour an image of values.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        ``(height, width)`` values, top row first.
+    visible : numpy.ndarray
+        Boolean, same shape: the pixels to draw; the rest are transparent.
+    vmin, vmax : float
+        Values at the ends of the colour map.
+    colormap : str
+        Matplotlib colour map name.
+
+    Returns
+    -------
+    bytes
+        A PNG.
+    """
+    import matplotlib  # pylint: disable=import-outside-toplevel
+    from PIL import Image  # pylint: disable=import-outside-toplevel
+
+    rgba = matplotlib.colormaps[colormap]((values - vmin) / (vmax - vmin), bytes=True)
+    rgba[..., 3] = np.where(visible, 255, 0)
+    buffer = io.BytesIO()
+    Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
+    return buffer.getvalue()
 
 
 class Viewer:
@@ -208,6 +261,7 @@ class Viewer:
     def __init__(self, db: str | Path | None = None):
         self.db = db
         self.outlines = Outlines(outlines_dir(db))
+        self.rasters = Rasters(db)
         self._tiles: OrderedDict[tuple, np.ndarray] = OrderedDict()
         self._opened: OrderedDict[tuple, xr.DataArray] = OrderedDict()
         self._lock = threading.Lock()
@@ -261,6 +315,7 @@ class Viewer:
                     key,
                     {
                         "id": ":".join(key),
+                        "dataset": carra2.NAME,
                         "frequency": asset["frequency"],
                         "variable": name,
                         "level_type": asset["level_type"],
@@ -292,7 +347,7 @@ class Viewer:
             half = carra2.GRID_SPACING / 2
             extent = [float(x[0] - half), float(y[0] - half), float(x[-1] + half), float(y[-1] + half)]
         return {
-            "layers": out,
+            "layers": out + self.rasters.layers(),
             "proj": carra2.PROJ,
             "extent": extent,
             "spacing": carra2.GRID_SPACING,
@@ -482,9 +537,7 @@ class Viewer:
             inside_y = (field["y"] >= bbox[1]) & (field["y"] <= bbox[3])
             if inside_x.any() and inside_y.any():
                 values = values[np.ix_(inside_y, inside_x)]
-        finite = values[np.isfinite(values)]
-        vmin, vmax = np.percentile(finite, [2, 98]) if finite.size else (0.0, 1.0)
-        return float(vmin), float(vmax if vmax > vmin else vmin + 1.0)
+        return fitted_range(values)
 
     def render(
         self,
@@ -521,9 +574,6 @@ class Viewer:
         bytes
             A PNG; transparent outside the grid and where the field has no value.
         """
-        import matplotlib  # pylint: disable=import-outside-toplevel
-        from PIL import Image  # pylint: disable=import-outside-toplevel
-
         x, y, values = field["x"], field["y"], field["values"]
         xmin, ymin, xmax, ymax = bbox
         dx = dy = carra2.GRID_SPACING
@@ -540,12 +590,7 @@ class Viewer:
             iy = np.rint((gy - y[0]) / dy).astype(int)
         inside = (ix >= 0) & (ix < x.size) & (iy >= 0) & (iy < y.size)
         crop = values[np.clip(iy, 0, y.size - 1), np.clip(ix, 0, x.size - 1)]
-        rgba = matplotlib.colormaps[colormap]((crop - vmin) / (vmax - vmin), bytes=True)
-        visible = np.isfinite(crop) & inside
-        rgba[..., 3] = np.where(visible, 255, 0)
-        buffer = io.BytesIO()
-        Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
-        return buffer.getvalue()
+        return to_png(crop, np.isfinite(crop) & inside, vmin, vmax, colormap)
 
     def point(
         self,
@@ -657,7 +702,33 @@ def create_app(db: str | Path | None = None) -> Starlette:
         text = param(request, "bbox")
         return tuple(float(v) for v in text.split(",")) if text else None  # type: ignore[return-value]
 
+    def view_crs(request: Request) -> str:
+        crs = param(request, "crs")
+        _to_native(crs)  # refuses projections that are not on offer
+        return carra2.PROJ if crs in (None, "", NATIVE) else crs
+
+    def planning(request: Request) -> dict[str, Any] | None:
+        dataset = param(request, "dataset")
+        if dataset not in (s4f_planning.NAME, rasters.ITS_LIVE):
+            return None
+        return viewer.rasters.asset(
+            param(request, "region"), param(request, "product"), param(request, "variable"), dataset=dataset
+        )
+
+    def planning_range(asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str) -> tuple[float, float]:
+        # A small image of the view is enough to fit the colours to.
+        aspect = (bbox[3] - bbox[1]) / (bbox[2] - bbox[0])
+        sample = viewer.rasters.image(asset, bbox, crs, 256, max(1, min(1024, round(256 * aspect))))
+        return fitted_range(sample, signed=asset["variables"][0] in rasters.SIGNED)
+
     def field(request: Request) -> Response:
+        asset = planning(request)
+        if asset is not None:
+            bbox = box(request) or tuple(asset["bbox"])
+            crs = view_crs(request) if box(request) else asset["crs"]
+            vmin, vmax = planning_range(asset, bbox, crs)
+            units = next((l["units"] for l in viewer.rasters.layers() if l["variable"] == asset["variables"][0]), None)
+            return JSONResponse({"time": None, "vmin": vmin, "vmax": vmax, "units": units})
         bbox = native_box(box(request), param(request, "crs"))
         entry = viewer.field(*selection(request), bbox)
         vmin, vmax = viewer.value_range(entry, bbox)
@@ -667,11 +738,22 @@ def create_app(db: str | Path | None = None) -> Starlette:
         bbox = box(request)
         if bbox is None:
             raise ValueError("bbox is required")
+        width = min(int(param(request, "width", "512")), MAX_PIXELS)
+        height = min(int(param(request, "height", "512")), MAX_PIXELS)
+        asset = planning(request)
+        if asset is not None:
+            name = asset["variables"][0]
+            values = viewer.rasters.image(asset, bbox, view_crs(request), width, height)
+            given = param(request, "vmin") and param(request, "vmax")
+            fitted = None if given else fitted_range(values, signed=name in rasters.SIGNED)
+            vmin = float(param(request, "vmin") or fitted[0])
+            vmax = float(param(request, "vmax") or fitted[1])
+            colormap = param(request, "colormap") or rasters.COLORMAPS.get(name, "viridis")
+            png = to_png(values, np.isfinite(values), vmin, vmax, colormap)
+            return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
         crs = param(request, "crs")
         covered = native_box(bbox, crs)
         entry = viewer.field(*selection(request), covered)
-        width = min(int(param(request, "width", "512")), MAX_PIXELS)
-        height = min(int(param(request, "height", "512")), MAX_PIXELS)
         fitted = viewer.value_range(entry, covered) if not (param(request, "vmin") and param(request, "vmax")) else None
         vmin = float(param(request, "vmin") or fitted[0])
         vmax = float(param(request, "vmax") or fitted[1])
@@ -680,6 +762,13 @@ def create_app(db: str | Path | None = None) -> Starlette:
         return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
 
     def point(request: Request) -> Response:
+        asset = planning(request)
+        if asset is not None:
+            found = viewer.rasters.value(
+                asset, float(param(request, "x")), float(param(request, "y")), view_crs(request)
+            )
+            value = None if found["value"] is None else round(found["value"], 4)
+            return JSONResponse({"times": [], "values": [value], **{k: found[k] for k in ("latitude", "longitude")}})
         frequency, variable, _, level = selection(request)
         series = viewer.point(
             frequency,

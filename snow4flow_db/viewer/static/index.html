@@ -61,7 +61,7 @@
 <aside>
   <div>
     <h1>Snow4Flow data</h1>
-    <div class="sub">CARRA2 as downloaded, drawn in each region's projection</div>
+    <div class="sub">CARRA2, planning rasters and ITS_LIVE speeds, drawn in each region's projection</div>
   </div>
   <div><label for="region">Region</label>
     <select id="region">
@@ -85,7 +85,8 @@
     <select id="colormap">
       <option>viridis</option><option>RdYlBu_r</option><option>coolwarm</option><option>Blues</option>
       <option>PuBu</option><option>inferno</option><option>magma</option><option>cividis</option>
-      <option>terrain</option><option>turbo</option>
+      <option>terrain</option><option>turbo</option><option>RdBu</option><option>RdBu_r</option>
+      <option>Greys</option>
     </select>
   </div>
   <div>
@@ -102,6 +103,7 @@
   </div>
   <div><label for="opacity">Opacity</label><input id="opacity" type="range" min="0" max="1" step="0.05" value="0.85" style="width:100%"></div>
   <div>
+    <label class="check"><input id="showData" type="checkbox" checked> Data layer</label>
     <label class="check"><input id="basemap" type="checkbox" checked> Base map</label>
     <div id="outlineChecks"></div>
   </div>
@@ -158,7 +160,14 @@ function selectedDate() {
   return state.layer.frequency === "monthly" ? value + "-01" : value;
 }
 
+// Static rasters: planning products from the catalog and ITS_LIVE speeds read from AWS.
+const isPlanning = (layer) => layer.dataset === "s4f_planning" || layer.dataset === "its_live";
+
 function selection() {
+  const layer = state.layer;
+  if (isPlanning(layer)) {
+    return { dataset: layer.dataset, region: layer.region, product: layer.product, variable: layer.variable };
+  }
   const params = { frequency: state.layer.frequency, variable: state.layer.variable };
   const date = selectedDate();
   if (date) params.date = date;
@@ -187,6 +196,21 @@ function onLayerChange() {
     }
   }
   $("colormap").value = layer.colormap;
+  // A planning raster covers one region: go to the regional view nearest to it.
+  if (isPlanning(layer)) {
+    const [lon, lat] = layer.center.map((d) => d * Math.PI / 180);
+    const apart = (key) => {   // angle between the raster's centre and the middle of a region's box
+      const box = REGIONS[key].box.map((d) => d * Math.PI / 180);
+      const lon2 = (box[0] + box[2]) / 2, lat2 = (box[1] + box[3]) / 2;
+      return Math.acos(Math.sin(lat) * Math.sin(lat2) + Math.cos(lat) * Math.cos(lat2) * Math.cos(lon - lon2));
+    };
+    const regional = Object.keys(REGIONS).filter((key) => REGIONS[key].box);
+    const home = regional.reduce((best, key) => (apart(key) < apart(best) ? key : best));
+    if (home !== $("region").value) {
+      $("region").value = home;
+      showRegion();
+    }
+  }
   refresh();
 }
 
@@ -258,21 +282,25 @@ async function refresh() {
   $("lmax").textContent = fmt(Number($("vmax").value));
   $("lunits").textContent = info.units || "";
   dataSource.updateParams({ ...params, vmin: $("vmin").value, vmax: $("vmax").value, colormap });
-  dataLayer.setVisible(true);
+  dataLayer.setVisible($("showData").checked);
   const shown = info.time ? info.time.replace("T", " ").slice(0, 16) + " UTC" : "static field";
-  setStatus(`${state.layer.long_name}${params.level ? " at " + params.level + " hPa" : ""}: ${shown}`);
+  const what = isPlanning(state.layer) ? `${state.layer.region}, ${state.layer.product}` : shown;
+  setStatus(`${state.layer.long_name}${params.level ? " at " + params.level + " hPa" : ""}: ${what}`);
   if (state.clicked) loadSeries();
 }
 
 async function loadSeries() {
   const layer = state.layer;
-  if (layer.frequency === "static") { $("chart").style.display = "none"; return; }
   const params = selection();
   delete params.date;
-  const year = $("date").value.slice(0, 4);
-  // A year of daily values, or everything there is of a monthly field.
-  params.start = layer.frequency === "daily" ? `${year}-01-01` : layer.time_start.slice(0, 10);
-  params.end = layer.frequency === "daily" ? `${year}-12-31` : layer.time_end.slice(0, 10);
+  if (layer.frequency === "static") {
+    params.start = params.end = "2000-01-01";   // a static field has one value, whatever the date
+  } else {
+    const year = $("date").value.slice(0, 4);
+    // A year of daily values, or everything there is of a monthly field.
+    params.start = layer.frequency === "daily" ? `${year}-01-01` : layer.time_start.slice(0, 10);
+    params.end = layer.frequency === "daily" ? `${year}-12-31` : layer.time_end.slice(0, 10);
+  }
   [params.x, params.y] = state.clicked;
   params.crs = viewCrs();
   $("chart").style.display = "block";
@@ -284,13 +312,25 @@ async function loadSeries() {
     const response = await fetch("/api/point?" + new URLSearchParams(params));
     const series = await response.json();
     if (!response.ok) throw new Error(series.error || response.statusText);
-    drawSeries(series, layer, params);
+    if (layer.frequency === "static") drawValue(series, layer); else drawSeries(series, layer, params);
   } catch (error) {
     $("ctitle").textContent = error.message;
   }
 }
 
+// A static field has one value at a point: it is stated, not plotted.
+function drawValue(series, layer) {
+  const value = series.values[0];
+  const units = series.units || layer.units || "";
+  $("ctitle").textContent = `${layer.long_name}: ` + (value === null || value === undefined ? "no value here" : `${fmt(value)} ${units}`);
+  const lon = series.longitude > 180 ? series.longitude - 360 : series.longitude;
+  const where = isPlanning(layer) ? ` · ${layer.region}, ${layer.product}` : "";
+  $("cwhere").textContent = `${series.latitude.toFixed(3)}°N, ${lon.toFixed(3)}°E${where}`;
+  $("plot").style.display = "none";
+}
+
 function drawSeries(series, layer, params) {
+  $("plot").style.display = "";
   const level = params.level ? ` at ${params.level} hPa` : "";
   $("ctitle").textContent = `${layer.long_name}${level} (${series.units || ""})`;
   const lon = series.longitude > 180 ? series.longitude - 360 : series.longitude;
@@ -343,7 +383,9 @@ async function start() {
 
   const groups = {};
   for (const layer of catalog.layers) {
-    const group = `${layer.frequency}, ${layer.level_type === "pressure" ? "pressure levels" : "single level"}`;
+    const group = layer.dataset === "its_live" ? "ITS_LIVE (read from AWS)"
+      : isPlanning(layer) ? `planning: ${layer.region}, ${layer.product}`
+      : `CARRA2 ${layer.frequency}, ${layer.level_type === "pressure" ? "pressure levels" : "single level"}`;
     (groups[group] ||= []).push(layer);
   }
   $("layer").innerHTML = Object.entries(groups).map(([group, layers]) =>
@@ -439,6 +481,7 @@ async function start() {
   for (const id of ["vmin", "vmax"]) $(id).onchange = () => { $("auto").checked = false; refresh(); };
   $("opacity").oninput = () => dataLayer.setOpacity(Number($("opacity").value));
   $("basemap").onchange = () => base.setVisible($("basemap").checked);
+  $("showData").onchange = () => { if ($("showData").checked) refresh(); else dataLayer.setVisible(false); };
   $("cclose").onclick = () => { $("chart").style.display = "none"; state.clicked = null; marker.setGeometry(null); };
 
   onLayerChange();

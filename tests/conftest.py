@@ -118,3 +118,18 @@ def cache(tmp_path: Path) -> Path:
     write_cds_file(root / "orography" / "_cds_reanalysis-pan-carra_orography_bd562f60_2000.nc", ["orog"], None)
     (root / "temperature" / f"{stem}_temperature_c16dd222_2002.part.nc").write_bytes(b"incomplete")
     return root
+
+
+@pytest.fixture(autouse=True)
+def no_remote_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Keep the viewer from reaching for ITS_LIVE on AWS during tests.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Pytest's patching fixture.
+    """
+    from snow4flow_db.viewer import rasters  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(rasters, "REMOTE", {**rasters.REMOTE, "regions": {}})

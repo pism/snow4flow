@@ -9,7 +9,15 @@ and the Snow4Flow planning rasters (surface, ice thickness, bed and observations
 
 ## Install
 
-Into the environment that has `pism-terra`:
+A conda environment `snow4flow` with everything needed, including `pism-terra` (from the main
+branch on GitHub) and this package in editable mode:
+
+```bash
+conda env create -f environment.yml
+conda activate snow4flow
+```
+
+Or, into an environment that already has `pism-terra`:
 
 ```bash
 pip install --no-deps -e .
@@ -100,7 +108,8 @@ each file is listed once and new downloads go to the common root.
 s4f-db serve            # then open http://127.0.0.1:8765
 ```
 
-A map of any catalogued CARRA2 variable, level and date; click for a time series at a cell. Each
+A map of any catalogued CARRA2 variable, level and date, and of the planning rasters; click for a
+time series at a cell. Each
 region is drawn in the projection its simulations use, north-up: Alaska in EPSG:5936, Arctic Canada
 and Svalbard in EPSG:3413. The whole Arctic is drawn on CARRA2's own grid. The files are never
 reprojected: the server warps the part of the field in view into the map's projection per image.
@@ -108,6 +117,17 @@ reprojected: the server warps the part of the field in view into the map's proje
 Only the storage chunks a view touches are read and they are kept in memory (about 2.7 GB at most;
 `S4F_VIEWER_CACHE` sets the number of chunks), so a first look at an area and period is slow and
 everything near it is fast.
+
+Catalogued planning rasters appear in the variable list, grouped by region and ice-thickness
+product; picking one moves the map to its region. They are read through the files' overviews, so
+a whole region draws in a second or two and a close-up almost at once. Clicking a static layer
+states its value at that point. Zero ice thickness is left clear.
+
+ITS_LIVE ice speeds (120 m mosaics, v2.1) for Alaska, Arctic Canada North and Svalbard are listed
+too. They are not in the catalog: the server reads them from ITS_LIVE's bucket on AWS as needed,
+so they need a network connection and are left out when it cannot be reached.
+
+"Data layer" switches the field off and on, leaving the base map and outlines.
 
 Glacier outlines are two optional layers, RGI glacier complexes (-C-) and glaciers (-G-), each
 with its own switch. Import them once (the complexes take a couple of minutes; from a network
