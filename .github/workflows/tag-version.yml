@@ -12,7 +12,7 @@ jobs:
     uses: ASFHyP3/actions/.github/workflows/reusable-bump-version.yml@v0.22.1
     permissions: {}
     with:
-      user: jhkennedy
-      email: me@jhkennedy.org
+      user: aaschwanden
+      email: 120698+aaschwanden@users.noreply.github.com
     secrets:
-      USER_TOKEN: ${{ secrets.JHK_CICD_PAK }}
+      USER_TOKEN: ${{ secrets.RELEASE_PAT }}
