@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [PEP 440](https://www.python.org/dev/peps/pep-0440/)
+and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0]
+
+### Added
+- `snow4flow-db`: a catalog (one SQLite file) of Snow4Flow data files registered where they are, with the command `s4f-db` (`init`, `ingest`, `status`, `list`, `serve`) and `Database.query(...)`, which opens the matching files lazily with xarray.
+- CARRA2 driver: registers the NetCDF files as CDS delivered them (daily and monthly, single and pressure levels), reports missing request-years (`s4f-db status carra2`), downloads them through pism-terra (`s4f-db carra2 fetch`, `s4f-db carra2 update`) and gathers scattered downloads under one root (`s4f-db carra2 consolidate`).
+- Planning-raster driver (`s4f-db ingest s4f_planning DIR`): registers the cloud-optimised GeoTIFFs written by `pism-s4f-planning` (surface, ice thickness, bed and observations) per region and ice-thickness product.
+- Viewer (`s4f-db serve`): a map of any catalogued CARRA2 variable, level and date with a time series on click, drawn in each region's projection (Alaska in EPSG:5936, Arctic Canada and Svalbard in EPSG:3413, the whole domain on CARRA2's grid).
+- Viewer: planning rasters as layers grouped by region and ice-thickness product, read through the files' overviews; a click states the value.
+- Viewer: ITS_LIVE ice speeds (120 m mosaics, v2.1) for RGI regions 01, 03 and 07, read from ITS_LIVE's bucket on AWS, shown where its land-ice mask has ice, in `cmg.speed` colours from 10 to 1000 m/yr.
+- Viewer: RGI glacier complexes (-C-) and glaciers (-G-) as optional outline layers, imported with `s4f-db outlines`; a checkbox switches the data layer off and on.
+- `environment.yml` for a `snow4flow` conda environment with pism-terra from GitHub.
+- Continuous integration and release automation with the [ASF HyP3 actions](https://github.com/ASFHyP3/actions), as in pism-terra: tests, static analysis and secret scanning on push, a changelog check on pull requests to `main`, a version label on pull requests to `release`, and tagging and releasing from `release`. Dependabot updates the pip and GitHub Actions dependencies weekly.
+- The pre-commit hooks of pism-terra (black, isort, numpydoc, mypy, pylint, pytest before a push), plus one that refuses commits on `main` and `release`.

@@ -92,6 +92,14 @@ def consolidate(
     done_roots = {a["root"] for a in sources}
 
     def one(asset: dict[str, Any]) -> None:
+        """
+        Copy one file into the common root, unless it is already there.
+
+        Parameters
+        ----------
+        asset : dict
+            Asset record of the file.
+        """
         source = Path(asset["path"])
         target = directory / DRIVERS[asset["dataset"]].common_relpath(asset)
         try:

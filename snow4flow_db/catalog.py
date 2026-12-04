@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 #: Bumped whenever the table layout changes.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: File name of the catalog inside the database directory.
 DB_NAME = "snow4flow.db"
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS assets (
     format TEXT, size INTEGER, mtime_ns INTEGER,
     time_start TEXT, time_end TEXT, n_times INTEGER, year INTEGER,
     frequency TEXT, level_type TEXT, levels TEXT, product_type TEXT,
-    grid_shape TEXT, region_key TEXT, bbox TEXT,
+    grid_shape TEXT, region_key TEXT, bbox TEXT, crs TEXT, product TEXT,
     request_name TEXT, request_hash TEXT, request TEXT,
     complete INTEGER, notes TEXT, ingested_at TEXT,
     UNIQUE (root, relpath)
@@ -76,12 +76,18 @@ ASSET_FIELDS = (
     "grid_shape",
     "region_key",
     "bbox",
+    "crs",
+    "product",
     "request_name",
     "request_hash",
     "request",
     "complete",
     "notes",
 )
+
+#: Columns added to ``assets`` since schema 1, by the version that introduced them. An older
+#: catalog is brought up to date the next time it is opened for writing.
+ADDED_COLUMNS = {2: (("crs", "TEXT"), ("product", "TEXT"))}
 
 #: Asset columns stored as JSON text.
 JSON_FIELDS = ("levels", "bbox", "request")
@@ -138,6 +144,16 @@ class Catalog:
     """
 
     def __init__(self, path: str | Path | None = None, readonly: bool = False):
+        """
+        Open the catalog file, creating or upgrading it unless read-only.
+
+        Parameters
+        ----------
+        path : str or pathlib.Path, optional
+            Catalog file; :func:`default_db_path` if omitted.
+        readonly : bool, default False
+            Open without the right to write. The file must exist.
+        """
         self.path = Path(path).expanduser() if path else default_db_path()
         if readonly:
             if not self.path.exists():
@@ -148,23 +164,53 @@ class Catalog:
             self.con = sqlite3.connect(self.path)
             self.con.executescript(SCHEMA)
             self.con.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+            self._upgrade()
             self.con.commit()
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA foreign_keys = ON")
         found = self.con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         if found is None or int(found[0]) != SCHEMA_VERSION:
             raise RuntimeError(
-                f"{self.path} has schema {found[0] if found else None}, this code needs {SCHEMA_VERSION}"
+                f"{self.path} has schema {found[0] if found else None}, this code needs {SCHEMA_VERSION}; "
+                "run `s4f-db init` to bring an older catalog up to date"
             )
+
+    def _upgrade(self) -> None:
+        """Add the columns an older catalog lacks and stamp it with the current schema version."""
+        found = int(self.con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0])
+        if found > SCHEMA_VERSION:
+            return  # written by newer code: left alone, and refused by the check that follows
+        have = {row[1] for row in self.con.execute("PRAGMA table_info(assets)")}
+        for version in sorted(ADDED_COLUMNS):
+            for name, kind in ADDED_COLUMNS[version]:
+                if version > found and name not in have:
+                    self.con.execute(f"ALTER TABLE assets ADD COLUMN {name} {kind}")
+        self.con.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
 
     def close(self) -> None:
         """Close the connection."""
         self.con.close()
 
     def __enter__(self) -> "Catalog":
+        """
+        Enter a ``with`` block.
+
+        Returns
+        -------
+        Catalog
+            The catalog itself.
+        """
         return self
 
     def __exit__(self, *exc: object) -> None:
+        """
+        Close the connection at the end of a ``with`` block.
+
+        Parameters
+        ----------
+        *exc : object
+            The exception that ended the block, if any; not used.
+        """
         self.close()
 
     # -- roots ---------------------------------------------------------------
@@ -392,7 +438,7 @@ class Catalog:
             )
         return asset_id
 
-    def remove_missing(self, root: str, present: Iterable[str], under: str = "") -> int:
+    def remove_missing(self, root: str, present: Iterable[str], under: str = "", dataset_id: int | None = None) -> int:
         """
         Drop catalog rows of a root whose files are gone.
 
@@ -404,6 +450,8 @@ class Catalog:
             Relative paths found by the scan.
         under : str, default ""
             Only consider rows whose relative path starts with this prefix.
+        dataset_id : int, optional
+            Only consider rows of this data set, so data sets can share a root.
 
         Returns
         -------
@@ -411,9 +459,11 @@ class Catalog:
             Number of rows removed.
         """
         present = set(present)
-        rows = self.con.execute(
-            "SELECT id, relpath FROM assets WHERE root = ? AND relpath LIKE ?", (root, under + "%")
-        ).fetchall()
+        sql = "SELECT id, relpath FROM assets WHERE root = ? AND relpath LIKE ?"
+        args: list[Any] = [root, under + "%"]
+        if dataset_id is not None:
+            sql, args = sql + " AND dataset_id = ?", [*args, dataset_id]
+        rows = self.con.execute(sql, args).fetchall()
         gone = [r["id"] for r in rows if r["relpath"] not in present]
         self.con.executemany("DELETE FROM assets WHERE id = ?", [(i,) for i in gone])
         return len(gone)
@@ -431,6 +481,7 @@ class Catalog:
         time: tuple[str | None, str | None] | None = None,
         region: str | None = None,
         grid_shape: str | None = None,
+        product: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Find files.
@@ -453,6 +504,9 @@ class Catalog:
             Region key (an RGI id or S4F target); matches files without one too if ``"*"``.
         grid_shape : str, optional
             ``"<ny>x<nx>"``.
+        product : str, optional
+            Source product a file was derived with, e.g. the ice-thickness product
+            ``"maffezzoli"`` or ``"frank"`` of a planning run.
 
         Returns
         -------
@@ -472,7 +526,13 @@ class Catalog:
                 f"WHERE v.name IN ({marks}) OR v.source_name IN ({marks}))"
             )
             args += names + names
-        for column, value in (("frequency", frequency), ("level_type", level_type), ("grid_shape", grid_shape)):
+        filters = (
+            ("frequency", frequency),
+            ("level_type", level_type),
+            ("grid_shape", grid_shape),
+            ("product", product),
+        )
+        for column, value in filters:
             if value:
                 where.append(f"a.{column} = ?")
                 args.append(value)
