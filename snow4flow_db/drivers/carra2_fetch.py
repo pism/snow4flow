@@ -39,7 +39,7 @@ class Task:
     """
     One file to download.
 
-    Parameters
+    Attributes
     ----------
     frequency : str
         ``"daily"``, ``"monthly"`` or ``"static"``.
@@ -73,12 +73,26 @@ class Task:
 
     @property
     def staged(self) -> bool:
-        """Whether the file replaces one, or is a partial year, and so goes through staging."""
+        """
+        Tell whether the file goes through staging.
+
+        Returns
+        -------
+        bool
+            True if the file replaces one, or is a partial year.
+        """
         return self.have > 0 or self.months != ALL_MONTHS
 
     @property
     def digest(self) -> str:
-        """The request digest of the file name."""
+        """
+        Return the request digest of the file name.
+
+        Returns
+        -------
+        str
+            The digest.
+        """
         return carra2.request_digest(self.request)
 
     def target(self, directory: Path) -> Path:
@@ -253,6 +267,19 @@ def resolve_root(catalog: Catalog, frequency: str, root: str | None = None) -> t
     roots = catalog.roots()
 
     def known(wanted: str) -> list[dict[str, Any]]:
+        """
+        List the catalogued files of a frequency that came from a known request.
+
+        Parameters
+        ----------
+        wanted : str
+            ``"daily"``, ``"monthly"`` or ``"static"``.
+
+        Returns
+        -------
+        list of dict
+            Asset records.
+        """
         assets = catalog.select_assets(dataset=carra2.NAME, frequency=wanted)
         return [a for a in assets if a["request_hash"] and a["request_name"]]
 
@@ -352,7 +379,7 @@ def run(
             first = group[0]
             direct = [t for t in group if not t.staged]
             if direct:
-                years = first.request.get("year") if frequency == "static" else [str(t.year) for t in direct]
+                years = first.request["year"] if frequency == "static" else [str(t.year) for t in direct]
                 body = {k: v for k, v in first.request.items() if k != "year"}
                 result["downloaded"] += download(
                     first.dataset,

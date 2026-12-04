@@ -75,7 +75,10 @@ dependencies:
   - black
   - httpx
   - isort
+  - pre-commit
+  - pylint
   - pytest
+  - pytest-cov
   - setuptools_scm>=6.2
   - pip:
       # project colormaps ("cmg.speed", ...); on PyPI, not on conda-forge

@@ -23,6 +23,21 @@ from .test_s4f_planning import REGION, write_product
 
 @pytest.fixture
 def client(cache: Path, tmp_path: Path) -> TestClient:
+    """
+    Build a client of the viewer over the catalogued CDS cache.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+
+    Returns
+    -------
+    starlette.testclient.TestClient
+        The client.
+    """
     db = tmp_path / "snow4flow.db"
     with Catalog(db) as catalog:
         carra2.ingest(catalog, cache)
@@ -30,11 +45,27 @@ def client(cache: Path, tmp_path: Path) -> TestClient:
 
 
 def test_page_is_served(client):
+    """
+    Check that the map page is served.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    """
     response = client.get("/")
     assert response.status_code == 200 and "Snow4Flow data" in response.text
 
 
 def test_catalog_lists_layers(client):
+    """
+    Check the layers and the grid extent the catalog reports.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    """
     catalog = client.get("/api/catalog").json()
     layers = {layer["id"]: layer for layer in catalog["layers"]}
     assert list(layers) == ["daily:t:pressure", "monthly:tp:single", "static:orog:single"]
@@ -48,6 +79,14 @@ def test_catalog_lists_layers(client):
 
 
 def test_field_reports_the_step_shown(client):
+    """
+    Check that a field reports the time step shown and its value range.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    """
     query = {"frequency": "daily", "variable": "t", "date": "2000-07-15", "level": 700}
     info = client.get("/api/field", params=query).json()
     assert info["time"] == "2000-07-15T00:00:00" and info["units"] == "K"
@@ -59,6 +98,16 @@ def test_field_reports_the_step_shown(client):
 
 
 def test_neighbouring_steps_are_kept(client, monkeypatch):
+    """
+    Check that the day after one already shown needs no file.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    monkeypatch : pytest.MonkeyPatch
+        Pytest's patching fixture.
+    """
     query = {"frequency": "daily", "variable": "t", "date": "2000-07-15", "level": 700}
     client.get("/api/field", params=query)
     # The whole chunk of days came with it: the next day needs no file at all.
@@ -68,6 +117,14 @@ def test_neighbouring_steps_are_kept(client, monkeypatch):
 
 
 def test_missing_data_is_a_404_with_a_reason(client):
+    """
+    Check that data that is not there is a 404 with a reason, and a bad request a 400.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    """
     gone = client.get("/api/field", params={"frequency": "daily", "variable": "t", "date": "1995-01-01", "level": 700})
     assert gone.status_code == 404 and "no daily t files" in gone.json()["error"]
     level = client.get("/api/field", params={"frequency": "daily", "variable": "t", "date": "2000-01-01", "level": 850})
@@ -79,6 +136,14 @@ def test_missing_data_is_a_404_with_a_reason(client):
 
 
 def test_render_draws_the_grid_and_leaves_the_rest_clear(client):
+    """
+    Check that an image is drawn over the grid and is clear beside it.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    """
     catalog = client.get("/api/catalog").json()
     xmin, ymin, xmax, ymax = catalog["extent"]
     width = xmax - xmin
@@ -103,6 +168,16 @@ def test_render_draws_the_grid_and_leaves_the_rest_clear(client):
 
 
 def test_views_in_a_regional_projection_are_warped(client, tmp_path):
+    """
+    Check fields, points and outlines in a regional projection.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     catalog = client.get("/api/catalog").json()
     assert list(catalog["views"]) == ["EPSG:5936", "EPSG:3413"] and "+lon_0=-150" in catalog["views"]["EPSG:5936"]
     xmin, ymin, xmax, ymax = catalog["extent"]
@@ -157,6 +232,14 @@ def test_views_in_a_regional_projection_are_warped(client, tmp_path):
 
 
 def test_point_series(client):
+    """
+    Check the time series of the cell at a point.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    """
     catalog = client.get("/api/catalog").json()
     xmin, ymin, _, _ = catalog["extent"]
     query = {
@@ -175,12 +258,37 @@ def test_point_series(client):
 
 
 def test_outlines_are_imported_and_served_by_view(client, tmp_path):
+    """
+    Check that outlines are imported, clipped to the view and simplified to suit it.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     assert client.get("/api/catalog").json()["outlines"] == []
     assert client.get("/api/outlines", params={"kind": "glaciers", "bbox": "0,0,1,1"}).status_code == 404
     assert client.get("/api/outlines", params={"kind": "moraines", "bbox": "0,0,1,1"}).status_code == 400
 
     # Two glaciers in geographic coordinates with a height, as the RGI files have them.
     def square(lon, lat):
+        """
+        Make a glacier outline with a height.
+
+        Parameters
+        ----------
+        lon : float
+            Longitude of its south-west corner.
+        lat : float
+            Latitude of its south-west corner.
+
+        Returns
+        -------
+        shapely.Polygon
+            A box of 0.2 by 0.1 degrees.
+        """
         return shapely.Polygon(
             [(lon, lat, 9.0), (lon + 0.2, lat, 9.0), (lon + 0.2, lat + 0.1, 9.0), (lon, lat + 0.1, 9.0)]
         )
@@ -217,11 +325,20 @@ def test_outlines_are_imported_and_served_by_view(client, tmp_path):
 
 
 def test_colorbar(client):
+    """
+    Check the size of the colour bar image.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    """
     response = client.get("/api/colorbar", params={"colormap": "Blues"})
     assert Image.open(io.BytesIO(response.content)).size == (256, 12)
 
 
 def test_chunk_arithmetic():
+    """Check which chunks cover an index range."""
     sizes = (319, 319, 319, 43)
     assert _tiles(sizes, 0, 318) == [(0, 319)]
     assert _tiles(sizes, 300, 640) == [(0, 319), (319, 638), (638, 957)]
@@ -230,10 +347,37 @@ def test_chunk_arithmetic():
 
 
 def test_only_the_tiles_in_view_are_read(client, monkeypatch):
+    """
+    Check that a view reads the tiles it touches, and none if it misses the grid.
+
+    Parameters
+    ----------
+    client : starlette.testclient.TestClient
+        Client of the viewer over the CDS cache.
+    monkeypatch : pytest.MonkeyPatch
+        Pytest's patching fixture.
+    """
     viewer_tiles = []
     original = api.Viewer.field
 
     def spy(self, *args, **kwargs):
+        """
+        Read a field and note the shape of what was read.
+
+        Parameters
+        ----------
+        self : Viewer
+            The viewer.
+        *args : tuple
+            Passed to :meth:`Viewer.field`.
+        **kwargs : dict
+            Passed to :meth:`Viewer.field`.
+
+        Returns
+        -------
+        dict
+            The field.
+        """
         entry = original(self, *args, **kwargs)
         viewer_tiles.append(entry["values"].shape)
         return entry
@@ -251,6 +395,16 @@ def test_only_the_tiles_in_view_are_read(client, monkeypatch):
 
 
 def test_planning_rasters_are_layers_drawn_north_up(cache, tmp_path):
+    """
+    Check that planning rasters are layers, drawn north-up whichever way they are stored.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     db = tmp_path / "snow4flow.db"
     runs = tmp_path / "ingest"
     write_product(runs / "maffezzoli", "bed", 10.0)  # stored south-up: 10 in the south, 15 in the north
@@ -316,7 +470,18 @@ def test_planning_rasters_are_layers_drawn_north_up(cache, tmp_path):
 
 def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeypatch):
     """
-    ITS_LIVE speeds are layers without being in the catalog, shown on ice only; a missing region is left out.
+    Check that ITS_LIVE speeds are layers without being in the catalog, shown on ice only.
+
+    A region whose file is missing is left out.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    monkeypatch : pytest.MonkeyPatch
+        Pytest's patching fixture.
     """
     import rasterio  # pylint: disable=import-outside-toplevel
     from rasterio.transform import from_origin  # pylint: disable=import-outside-toplevel

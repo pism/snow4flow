@@ -29,7 +29,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["black", "httpx", "isort", "pytest"]
+dev = ["black", "httpx", "isort", "pre-commit", "pylint", "pytest", "pytest-cov"]
 
 [project.scripts]
 s4f-db = "snow4flow_db.cli:main"
@@ -53,3 +53,32 @@ line_length = 120
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.12"
+explicit_package_bases = true
+mypy_path = "."
+check_untyped_defs = true
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unused_configs = true
+
+[tool.pylint.messages_control]
+disable = """
+    too-many-lines,
+    too-many-positional-arguments,
+    no-else-return,
+    bare-except
+"""
+
+[tool.pylint.format]
+max-line-length = 120
+
+[tool.numpydoc_validation]
+checks = [
+    "all",   # report on all checks, except the below
+    "EX01",
+    "SA01",
+    "ES01",
+]

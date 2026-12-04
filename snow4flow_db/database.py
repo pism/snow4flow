@@ -25,13 +25,39 @@ class QueryResult:
     """
 
     def __init__(self, assets: list[dict[str, Any]], variables: Sequence[str] | None = None):
+        """
+        Keep the matched assets.
+
+        Parameters
+        ----------
+        assets : list of dict
+            Asset records from :meth:`Catalog.select_assets`.
+        variables : sequence of str, optional
+            Variables the query asked for.
+        """
         self.assets = assets
         self.variables = list(variables) if variables else None
 
     def __len__(self) -> int:
+        """
+        Count the matched files.
+
+        Returns
+        -------
+        int
+            Number of files.
+        """
         return len(self.assets)
 
     def __repr__(self) -> str:
+        """
+        Describe the result in one line.
+
+        Returns
+        -------
+        str
+            Number of files and their total size.
+        """
         size = sum(a["size"] or 0 for a in self.assets) / 1e9
         return f"<QueryResult: {len(self)} files, {size:.1f} GB>"
 
@@ -85,6 +111,14 @@ class Database:
     """
 
     def __init__(self, path: str | Path | None = None):
+        """
+        Open the catalog for reading.
+
+        Parameters
+        ----------
+        path : str or pathlib.Path, optional
+            Catalog file; the default location if omitted.
+        """
         self.catalog = Catalog(path, readonly=True)
 
     def datasets(self) -> pd.DataFrame:

@@ -16,6 +16,21 @@ STEM = "_cds_reanalysis-pan-carra-means"
 
 @pytest.fixture
 def catalog(cache: Path, tmp_path: Path):
+    """
+    Catalogue the CDS cache as the root ``daily`` and two more files as the root ``other``.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+
+    Yields
+    ------
+    Catalog
+        The open catalog.
+    """
     other = tmp_path / "other"
     write_cds_file(other / "2m_temperature" / f"{STEM}_2m_temperature_1986.nc", ["t2m"], days(1986))
     write_cds_file(
@@ -28,6 +43,18 @@ def catalog(cache: Path, tmp_path: Path):
 
 
 def test_consolidate_copies_into_the_common_layout(catalog, cache: Path, tmp_path: Path):
+    """
+    Check that files are copied into the common layout, once, and again if cut short.
+
+    Parameters
+    ----------
+    catalog : Catalog
+        Catalog of the files the test starts with.
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     common = tmp_path / "s4f-data"
     result = consolidate(catalog, "s4f-data", common)
     assert (result["copied"], result["present"], result["failed"]) == (8, 0, {})
@@ -52,6 +79,18 @@ def test_consolidate_copies_into_the_common_layout(catalog, cache: Path, tmp_pat
 
 
 def test_drop_old_roots_leaves_one_copy_in_the_catalog(catalog, cache: Path, tmp_path: Path):
+    """
+    Check that dropping the old roots leaves only the copies catalogued, and usable.
+
+    Parameters
+    ----------
+    catalog : Catalog
+        Catalog of the files the test starts with.
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     common = tmp_path / "s4f-data"
     result = consolidate(catalog, "s4f-data", common, drop_old_roots=True)
     assert result["dropped"] == ["daily", "other"]
@@ -69,7 +108,28 @@ def test_drop_old_roots_leaves_one_copy_in_the_catalog(catalog, cache: Path, tmp
 
 
 def test_a_failed_copy_keeps_its_root(catalog, tmp_path: Path):
+    """
+    Check that a root with a file that could not be copied is not dropped.
+
+    Parameters
+    ----------
+    catalog : Catalog
+        Catalog of the files the test starts with.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+
     def copy(source: Path, target: Path) -> None:
+        """
+        Copy a file, failing for 2 m temperature.
+
+        Parameters
+        ----------
+        source : pathlib.Path
+            File to copy.
+        target : pathlib.Path
+            Where to.
+        """
         if "2m_temperature" in source.name:
             raise OSError("disk went away")
         target.write_bytes(source.read_bytes())

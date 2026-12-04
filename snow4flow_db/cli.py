@@ -228,14 +228,14 @@ def cmd_consolidate(args: argparse.Namespace) -> int:
     return 1 if result["failed"] else 0
 
 
-def cmd_carra2_requests(args: argparse.Namespace) -> int:
+def cmd_carra2_requests(_args: argparse.Namespace) -> int:
     """
     Print the CDS requests the database is built from.
 
     Parameters
     ----------
-    args : argparse.Namespace
-        Parsed arguments.
+    _args : argparse.Namespace
+        Parsed arguments; not used.
 
     Returns
     -------
@@ -331,8 +331,8 @@ def cmd_carra2_fetch(args: argparse.Namespace) -> int:
             return 1
         result = carra2_fetch.run(catalog, tasks, root=args.root, max_workers=args.max_workers)
     print(f"\n{len(result['downloaded'])} files downloaded, {len(result['kept'])} refreshes brought nothing new")
-    for name, error in result["failed"].items():
-        print(f"FAILED {name}: {error}")
+    for name, reason in result["failed"].items():
+        print(f"FAILED {name}: {reason}")
     return 1 if result["failed"] else 0
 
 

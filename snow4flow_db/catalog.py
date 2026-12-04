@@ -144,6 +144,16 @@ class Catalog:
     """
 
     def __init__(self, path: str | Path | None = None, readonly: bool = False):
+        """
+        Open the catalog file, creating or upgrading it unless read-only.
+
+        Parameters
+        ----------
+        path : str or pathlib.Path, optional
+            Catalog file; :func:`default_db_path` if omitted.
+        readonly : bool, default False
+            Open without the right to write. The file must exist.
+        """
         self.path = Path(path).expanduser() if path else default_db_path()
         if readonly:
             if not self.path.exists():
@@ -182,9 +192,25 @@ class Catalog:
         self.con.close()
 
     def __enter__(self) -> "Catalog":
+        """
+        Enter a ``with`` block.
+
+        Returns
+        -------
+        Catalog
+            The catalog itself.
+        """
         return self
 
     def __exit__(self, *exc: object) -> None:
+        """
+        Close the connection at the end of a ``with`` block.
+
+        Parameters
+        ----------
+        *exc : object
+            The exception that ended the block, if any; not used.
+        """
         self.close()
 
     # -- roots ---------------------------------------------------------------
@@ -433,7 +459,8 @@ class Catalog:
             Number of rows removed.
         """
         present = set(present)
-        sql, args = "SELECT id, relpath FROM assets WHERE root = ? AND relpath LIKE ?", [root, under + "%"]
+        sql = "SELECT id, relpath FROM assets WHERE root = ? AND relpath LIKE ?"
+        args: list[Any] = [root, under + "%"]
         if dataset_id is not None:
             sql, args = sql + " AND dataset_id = ?", [*args, dataset_id]
         rows = self.con.execute(sql, args).fetchall()

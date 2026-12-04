@@ -58,7 +58,19 @@ def write_product(
 
 @pytest.fixture
 def runs(tmp_path: Path) -> Path:
-    """Two runs of one region, one per ice-thickness product, plus things that are not products."""
+    """
+    Write two runs of one region, one per ice-thickness product, plus things that are not products.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+
+    Returns
+    -------
+    pathlib.Path
+        The folder holding the runs.
+    """
     top = tmp_path / "ingest"
     for product, thickness in (("maffezzoli", 100.0), ("frank", 200.0)):
         write_product(top / product, "surface", 1000.0, south_up=product == "maffezzoli")
@@ -73,6 +85,16 @@ def runs(tmp_path: Path) -> Path:
 
 
 def test_ingest_records_region_product_and_grid(runs, tmp_path):
+    """
+    Check what is recorded of a planning raster, and that ingesting again changes nothing.
+
+    Parameters
+    ----------
+    runs : pathlib.Path
+        Folder holding the planning runs.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     with Catalog(tmp_path / "snow4flow.db") as catalog:
         counts = s4f_planning.ingest(catalog, runs)
         assert counts == {"added": 7, "unchanged": 0, "failed": 0, "removed": 0}
@@ -99,6 +121,16 @@ def test_ingest_records_region_product_and_grid(runs, tmp_path):
 
 
 def test_product_comes_from_the_folder_or_the_option(runs, tmp_path):
+    """
+    Check that the product is the run folder's name unless one is given.
+
+    Parameters
+    ----------
+    runs : pathlib.Path
+        Folder holding the planning runs.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     with Catalog(tmp_path / "a.db") as catalog:
         s4f_planning.ingest(catalog, runs / "frank")  # the run folder itself
         assert {a["product"] for a in catalog.select_assets(region="*")} == {"frank"}
@@ -108,6 +140,16 @@ def test_product_comes_from_the_folder_or_the_option(runs, tmp_path):
 
 
 def test_open_is_lazy_south_to_north_and_needs_one_product(runs, tmp_path):
+    """
+    Check that rasters open lazily, south to north, and that products are not mixed.
+
+    Parameters
+    ----------
+    runs : pathlib.Path
+        Folder holding the planning runs.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     db = tmp_path / "snow4flow.db"
     with Catalog(db) as catalog:
         s4f_planning.ingest(catalog, runs)
@@ -134,6 +176,16 @@ def test_open_is_lazy_south_to_north_and_needs_one_product(runs, tmp_path):
 
 
 def test_regions_do_not_mix(runs, tmp_path):
+    """
+    Check that rasters of different regions are not opened together.
+
+    Parameters
+    ----------
+    runs : pathlib.Path
+        Folder holding the planning runs.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     write_product(runs / "frank", "bed", 5.0, region="S4F_target_03", crs="EPSG:3413")
     db = tmp_path / "snow4flow.db"
     with Catalog(db) as catalog:
@@ -147,6 +199,18 @@ def test_regions_do_not_mix(runs, tmp_path):
 
 
 def test_shares_a_root_with_carra2_without_pruning_it(runs, cache, tmp_path):
+    """
+    Check that two data sets under one root leave each other's records alone.
+
+    Parameters
+    ----------
+    runs : pathlib.Path
+        Folder holding the planning runs.
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     # Both data sets under one storage root: scanning one must not drop the other's rows.
     top = tmp_path / "common"
     top.mkdir()
@@ -162,6 +226,18 @@ def test_shares_a_root_with_carra2_without_pruning_it(runs, cache, tmp_path):
 
 
 def test_older_catalog_is_brought_up_to_date(runs, tmp_path, capsys):
+    """
+    Check that a catalog of an older schema is refused until ``init`` upgrades it.
+
+    Parameters
+    ----------
+    runs : pathlib.Path
+        Folder holding the planning runs.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    capsys : pytest.CaptureFixture
+        Pytest's capture of what is printed.
+    """
     db = tmp_path / "snow4flow.db"
     Catalog(db).close()
     con = sqlite3.connect(db)  # back to schema 1: without the two columns

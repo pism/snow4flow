@@ -160,6 +160,14 @@ class Outlines:
     """
 
     def __init__(self, directory: str | Path):
+        """
+        Remember where the outlines are; nothing is read yet.
+
+        Parameters
+        ----------
+        directory : str or pathlib.Path
+            Folder written by :func:`import_outlines`.
+        """
         self.directory = Path(directory)
         self._frames: dict[tuple[str, float], tuple[int, Any]] = {}
         self._lock = threading.Lock()
@@ -241,7 +249,7 @@ class Outlines:
             bbox = Transformer.from_crs(crs, carra2.PROJ, always_xy=True).transform_bounds(*bbox, densify_pts=21)
             to_view = Transformer.from_crs(carra2.PROJ, crs, always_xy=True)
         wanted = (bbox[2] - bbox[0]) / VIEW_DETAIL
-        tolerance = max([t for t in TOLERANCES if t <= wanted], default=TOLERANCES[0])
+        tolerance = max((t for t in TOLERANCES if t <= wanted), default=TOLERANCES[0])
         frame = self._frame(kind, tolerance)
         chosen = frame.iloc[frame.sindex.query(_box(bbox))]
         lines = shapely.clip_by_rect(shapely.boundary(chosen.geometry.values), *bbox)
@@ -253,7 +261,10 @@ class Outlines:
         for line, row in zip(lines, chosen[columns].itertuples(index=False)):
             if line is None or line.is_empty:
                 continue
-            properties = {c: (None if v != v else v) for c, v in zip(columns, row)}  # NaN is not JSON
+            # NaN is not JSON, and is the one value that differs from itself.
+            properties = {
+                c: (None if v != v else v) for c, v in zip(columns, row)  # pylint: disable=comparison-with-itself
+            }
             features.append(
                 {"type": "Feature", "properties": properties, "geometry": json.loads(shapely.to_geojson(line))}
             )

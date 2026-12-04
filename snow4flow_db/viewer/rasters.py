@@ -15,7 +15,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 
@@ -27,9 +27,35 @@ logger = logging.getLogger(__name__)
 #: Dataset name of the ITS_LIVE layers.
 ITS_LIVE = "its_live"
 
+
+class Remote(TypedDict):
+    """
+    Where a set of remote mosaics is and what it holds.
+
+    Attributes
+    ----------
+    url : str
+        Address of a file, with ``{region}`` and ``{field}`` to fill in.
+    field : str
+        Field shown.
+    mask : str
+        Field that is 1 where the shown field counts.
+    product : str
+        Version of the mosaics.
+    regions : dict
+        RGI region number to the region's name; empty turns the layers off.
+    """
+
+    url: str
+    field: str
+    mask: str
+    product: str
+    regions: dict[str, str]
+
+
 #: ITS_LIVE regional mosaics of ice speed (120 m, v2.1), read from AWS: where they are,
 #: which version, the land-ice mask that goes with them, and the RGI regions on offer. Empty ``regions`` turns the layers off.
-REMOTE = {
+REMOTE: Remote = {
     "url": (
         "https://its-live-data.s3.amazonaws.com/velocity_mosaic/v2.1/static/cog/"
         "ITS_LIVE_velocity_120m_RGI{region}A_0000_V02.1_{field}.tif"
@@ -104,6 +130,14 @@ class Rasters:
     """
 
     def __init__(self, db: str | Path | None = None):
+        """
+        Remember the catalog; no file is opened yet.
+
+        Parameters
+        ----------
+        db : str or pathlib.Path, optional
+            Catalog file; the default location if omitted.
+        """
         self.db = db
         self._open: OrderedDict[tuple[str, int | None], Any] = OrderedDict()
         self._remote: dict[str, dict[str, Any]] = {}
@@ -243,14 +277,14 @@ class Rasters:
 
         Parameters
         ----------
-        dataset : str
-            ``s4f_planning`` or :data:`ITS_LIVE`.
         region : str
             Region id.
         product : str
             Ice-thickness product of the run.
         variable : str
             Variable name.
+        dataset : str
+            ``s4f_planning`` or :data:`ITS_LIVE`.
 
         Returns
         -------
@@ -365,6 +399,21 @@ class Rasters:
         from rasterio.vrt import WarpedVRT  # pylint: disable=import-outside-toplevel
 
         def read(what: dict[str, Any], resampling: Any) -> tuple[np.ndarray, np.ndarray]:
+            """
+            Read a file warped onto the image.
+
+            Parameters
+            ----------
+            what : dict
+                An asset record; only its ``path`` is needed.
+            resampling : rasterio.enums.Resampling
+                How to resample.
+
+            Returns
+            -------
+            tuple of numpy.ndarray
+                The values, and where the file has a value.
+            """
             source = self._overview(what, bbox, crs, width)
             with WarpedVRT(
                 source,

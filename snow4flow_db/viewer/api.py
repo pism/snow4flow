@@ -7,15 +7,23 @@ simulations of that region use, and the field is warped into it per image. Only 
 are read, and they are kept in memory, so panning, zooming and stepping to a
 neighbouring day mostly re-crop what is already there.
 
-Endpoints
----------
-``/api/catalog``   layers (CARRA2 variable x frequency; planning rasters per region and product; ITS_LIVE speeds),
-                   their levels and time span, the grid.
-``/api/field``     the time step actually shown for a date, and its value range.
-``/api/render``    PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters).
-``/api/point``     time series at a point.
-``/api/outlines``  glacier complex or glacier outlines in a bounding box, as GeoJSON in the map projection.
-``/api/colorbar``  PNG strip of a colour map, for the legend.
+Notes
+-----
+The endpoints:
+
+``/api/catalog``
+    Layers (CARRA2 variable x frequency; planning rasters per region and product; ITS_LIVE speeds),
+    their levels and time span, the grid.
+``/api/field``
+    The time step actually shown for a date, and its value range.
+``/api/render``
+    PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters).
+``/api/point``
+    Time series at a point.
+``/api/outlines``
+    Glacier complex or glacier outlines in a bounding box, as GeoJSON in the map projection.
+``/api/colorbar``
+    PNG strip of a colour map, for the legend.
 """
 
 from __future__ import annotations
@@ -28,7 +36,7 @@ import warnings
 from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, cast
 
 import numpy as np
 import pandas as pd
@@ -268,7 +276,6 @@ def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, co
     bytes
         A PNG.
     """
-    import matplotlib  # pylint: disable=import-outside-toplevel
     from PIL import Image  # pylint: disable=import-outside-toplevel
 
     rgba = named_colormap(colormap)((values - vmin) / (vmax - vmin), bytes=True)
@@ -289,6 +296,14 @@ class Viewer:
     """
 
     def __init__(self, db: str | Path | None = None):
+        """
+        Set up the readers and the caches; no file is opened yet.
+
+        Parameters
+        ----------
+        db : str or pathlib.Path, optional
+            Catalog file; the default location if omitted.
+        """
         self.db = db
         self.outlines = Outlines(outlines_dir(db))
         self.rasters = Rasters(db)
@@ -648,6 +663,8 @@ class Viewer:
             Pressure level, hPa.
         start, end : str
             ISO dates bounding the series.
+        crs : str, optional
+            Projection ``x`` and ``y`` are in: CARRA2's own by default, or one of :data:`VIEW_CRS`.
 
         Returns
         -------
@@ -701,21 +718,106 @@ def create_app(db: str | Path | None = None) -> Starlette:
     viewer = Viewer(db)
 
     def param(request: Request, name: str, default: str | None = None) -> str | None:
-        # OpenLayers sends its WMS parameters in upper case.
+        """
+        Read a query parameter.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+        name : str
+            Parameter name, lower case; OpenLayers sends its WMS parameters in upper case, so that is tried too.
+        default : str, optional
+            Value if the parameter is absent.
+
+        Returns
+        -------
+        str or None
+            The value; None if absent and there is no default.
+        """
         query = request.query_params
         return query.get(name, query.get(name.upper(), default))
 
+    def required(request: Request, name: str, default: str | None = None) -> str:
+        """
+        Read a query parameter that must have a value.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+        name : str
+            Parameter name.
+        default : str, optional
+            Value if the parameter is absent.
+
+        Returns
+        -------
+        str
+            The value.
+
+        Raises
+        ------
+        ValueError
+            If the parameter is absent and there is no default.
+        """
+        value = param(request, name, default)
+        if value is None:
+            raise ValueError(f"{name} is required")
+        return value
+
     def selection(request: Request) -> tuple[str, str, str | None, float | None]:
+        """
+        Read which CARRA2 field a request is about.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        tuple
+            Frequency (daily unless given), variable, date and pressure level.
+        """
         level = param(request, "level")
         return (
-            param(request, "frequency", "daily"),
-            param(request, "variable"),
+            required(request, "frequency", "daily"),
+            # No file holds a variable that was not named: the lookup answers that with a 404.
+            cast(str, param(request, "variable")),
             param(request, "date"),
             float(level) if level not in (None, "") else None,
         )
 
-    def guarded(handler):
+    def guarded(handler: Callable[[Request], Response]) -> Callable[[Request], Response]:
+        """
+        Turn a handler's errors into JSON responses.
+
+        Parameters
+        ----------
+        handler : callable
+            A request handler.
+
+        Returns
+        -------
+        callable
+            The handler, answering 404 for data that is not there and 400 for a bad request.
+        """
+
         def wrapped(request: Request) -> Response:
+            """
+            Call the handler and report its errors.
+
+            Parameters
+            ----------
+            request : starlette.requests.Request
+                The request.
+
+            Returns
+            -------
+            starlette.responses.Response
+                The handler's response, or the error as JSON.
+            """
             try:
                 return handler(request)
             except NotAvailable as error:
@@ -726,18 +828,70 @@ def create_app(db: str | Path | None = None) -> Starlette:
         return wrapped
 
     def catalog(_: Request) -> Response:
+        """
+        Serve ``/api/catalog``.
+
+        Parameters
+        ----------
+        _ : starlette.requests.Request
+            The request; not used.
+
+        Returns
+        -------
+        starlette.responses.Response
+            :meth:`Viewer.catalog` as JSON.
+        """
         return JSONResponse(viewer.catalog())
 
     def box(request: Request) -> tuple[float, float, float, float] | None:
+        """
+        Read the bounding box of a request.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        tuple of float or None
+            ``xmin, ymin, xmax, ymax``; None if the request has no ``bbox``.
+        """
         text = param(request, "bbox")
         return tuple(float(v) for v in text.split(",")) if text else None  # type: ignore[return-value]
 
     def view_crs(request: Request) -> str:
+        """
+        Read the projection of the view.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        str
+            The ``crs`` asked for, or CARRA2's PROJ string if none or ``"CARRA2"`` is.
+        """
         crs = param(request, "crs")
         _to_native(crs)  # refuses projections that are not on offer
         return carra2.PROJ if crs in (None, "", NATIVE) else crs
 
     def planning(request: Request) -> dict[str, Any] | None:
+        """
+        Find the static raster a request is about, if it is about one.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        dict or None
+            The asset record; None if the request is about a CARRA2 field.
+        """
         dataset = param(request, "dataset")
         if dataset not in (s4f_planning.NAME, rasters.ITS_LIVE):
             return None
@@ -746,12 +900,64 @@ def create_app(db: str | Path | None = None) -> Starlette:
         )
 
     def planning_range(asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str) -> tuple[float, float]:
+        """
+        Fit the colour range of a static raster to a view.
+
+        Parameters
+        ----------
+        asset : dict
+            The asset record.
+        bbox : tuple of float
+            ``xmin, ymin, xmax, ymax`` in ``crs``.
+        crs : str
+            Projection of the view.
+
+        Returns
+        -------
+        tuple of float
+            Values at the ends of the colour map.
+        """
         # A small image of the view is enough to fit the colours to.
         aspect = (bbox[3] - bbox[1]) / (bbox[2] - bbox[0])
         sample = viewer.rasters.image(asset, bbox, crs, 256, max(1, min(1024, round(256 * aspect))))
         return fitted_range(sample, signed=asset["variables"][0] in rasters.SIGNED)
 
+    def colour_range(request: Request, fit: Callable[[], tuple[float, float]]) -> tuple[float, float]:
+        """
+        Read the colour range of a request, fitting what it leaves out.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+        fit : callable
+            Returns the range fitted to the view; called unless both ``vmin`` and ``vmax`` are given.
+
+        Returns
+        -------
+        tuple of float
+            Values at the ends of the colour map.
+        """
+        low, high = param(request, "vmin"), param(request, "vmax")
+        if low and high:
+            return float(low), float(high)
+        fitted = fit()
+        return float(low or fitted[0]), float(high or fitted[1])
+
     def field(request: Request) -> Response:
+        """
+        Serve ``/api/field``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            The time of the step shown, the fitted colour range and the units, as JSON.
+        """
         asset = planning(request)
         if asset is not None:
             bbox = box(request) or tuple(asset["bbox"])
@@ -759,43 +965,64 @@ def create_app(db: str | Path | None = None) -> Starlette:
             vmin, vmax = planning_range(asset, bbox, crs)
             units = next((l["units"] for l in viewer.rasters.layers() if l["variable"] == asset["variables"][0]), None)
             return JSONResponse({"time": None, "vmin": vmin, "vmax": vmax, "units": units})
-        bbox = native_box(box(request), param(request, "crs"))
-        entry = viewer.field(*selection(request), bbox)
-        vmin, vmax = viewer.value_range(entry, bbox)
+        covered = native_box(box(request), param(request, "crs"))
+        entry = viewer.field(*selection(request), covered)
+        vmin, vmax = viewer.value_range(entry, covered)
         return JSONResponse({"time": entry["time"], "vmin": vmin, "vmax": vmax, "units": entry["units"]})
 
     def render(request: Request) -> Response:
+        """
+        Serve ``/api/render``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            A PNG of the field over the request's bounding box.
+        """
         bbox = box(request)
         if bbox is None:
             raise ValueError("bbox is required")
-        width = min(int(param(request, "width", "512")), MAX_PIXELS)
-        height = min(int(param(request, "height", "512")), MAX_PIXELS)
+        width = min(int(required(request, "width", "512")), MAX_PIXELS)
+        height = min(int(required(request, "height", "512")), MAX_PIXELS)
         asset = planning(request)
         if asset is not None:
             name = asset["variables"][0]
             values = viewer.rasters.image(asset, bbox, view_crs(request), width, height)
-            given = param(request, "vmin") and param(request, "vmax")
-            fitted = None if given else fitted_range(values, signed=name in rasters.SIGNED)
-            vmin = float(param(request, "vmin") or fitted[0])
-            vmax = float(param(request, "vmax") or fitted[1])
+            vmin, vmax = colour_range(request, lambda: fitted_range(values, signed=name in rasters.SIGNED))
             colormap = param(request, "colormap") or rasters.COLORMAPS.get(name, "viridis")
             png = to_png(values, np.isfinite(values), vmin, vmax, colormap)
             return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
         crs = param(request, "crs")
         covered = native_box(bbox, crs)
         entry = viewer.field(*selection(request), covered)
-        fitted = viewer.value_range(entry, covered) if not (param(request, "vmin") and param(request, "vmax")) else None
-        vmin = float(param(request, "vmin") or fitted[0])
-        vmax = float(param(request, "vmax") or fitted[1])
-        colormap = param(request, "colormap") or COLORMAPS.get(param(request, "variable"), "viridis")
+        vmin, vmax = colour_range(request, lambda: viewer.value_range(entry, covered))
+        colormap = param(request, "colormap") or COLORMAPS.get(param(request, "variable") or "", "viridis")
         png = viewer.render(entry, bbox, width, height, vmin, vmax, colormap, crs)
         return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
 
     def point(request: Request) -> Response:
+        """
+        Serve ``/api/point``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            The time series at the point, or the one value of a static raster, as JSON.
+        """
         asset = planning(request)
         if asset is not None:
             found = viewer.rasters.value(
-                asset, float(param(request, "x")), float(param(request, "y")), view_crs(request)
+                asset, float(required(request, "x")), float(required(request, "y")), view_crs(request)
             )
             value = None if found["value"] is None else round(found["value"], 4)
             return JSONResponse({"times": [], "values": [value], **{k: found[k] for k in ("latitude", "longitude")}})
@@ -803,35 +1030,76 @@ def create_app(db: str | Path | None = None) -> Starlette:
         series = viewer.point(
             frequency,
             variable,
-            float(param(request, "x")),
-            float(param(request, "y")),
+            float(required(request, "x")),
+            float(required(request, "y")),
             level,
-            param(request, "start"),
-            param(request, "end"),
+            # A request without ``start`` or ``end`` is answered as before: these go on as they are.
+            cast(str, param(request, "start")),
+            cast(str, param(request, "end")),
             param(request, "crs"),
         )
         return JSONResponse(series)
 
     def outlines(request: Request) -> Response:
-        bbox = tuple(float(v) for v in param(request, "bbox").split(","))
+        """
+        Serve ``/api/outlines``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            The outlines in the request's bounding box as GeoJSON; 404 if that set was not imported.
+        """
+        bbox = tuple(float(v) for v in required(request, "bbox").split(","))
         try:
             crs = param(request, "crs")
             _to_native(crs)  # refuses projections that are not on offer
             view = None if crs in (None, "", NATIVE) else crs
-            return JSONResponse(viewer.outlines.select(param(request, "kind", "complexes"), bbox, view))
+            return JSONResponse(
+                viewer.outlines.select(required(request, "kind", "complexes"), bbox, view)  # type: ignore[arg-type]
+            )
         except FileNotFoundError as error:
             return JSONResponse({"error": str(error)}, status_code=404)
 
     def colorbar(request: Request) -> Response:
-        import matplotlib  # pylint: disable=import-outside-toplevel
+        """
+        Serve ``/api/colorbar``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            A PNG strip of the colour map.
+        """
         from PIL import Image  # pylint: disable=import-outside-toplevel
 
-        ramp = named_colormap(param(request, "colormap", "viridis"))(np.linspace(0, 1, 256), bytes=True)
+        ramp = named_colormap(required(request, "colormap", "viridis"))(np.linspace(0, 1, 256), bytes=True)
         buffer = io.BytesIO()
         Image.fromarray(np.repeat(ramp[None, :, :], 12, axis=0), "RGBA").save(buffer, "PNG")
         return Response(buffer.getvalue(), media_type="image/png", headers={"Cache-Control": "max-age=86400"})
 
     def index(_: Request) -> Response:
+        """
+        Serve the map page.
+
+        Parameters
+        ----------
+        _ : starlette.requests.Request
+            The request; not used.
+
+        Returns
+        -------
+        starlette.responses.Response
+            The page.
+        """
         return FileResponse(STATIC / "index.html")
 
     return Starlette(

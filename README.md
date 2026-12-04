@@ -160,3 +160,18 @@ The catalog lives at `$S4F_DATABASE_DIR/snow4flow.db`, or `~/.local/share/snow4f
 ```bash
 python -m pytest
 ```
+
+## Development
+
+Work on `dev` (or a branch of your own) and open a pull request to `main`; `main` and `release`
+do not take direct pushes. A pull request to `main` must add a line to `CHANGELOG.md`. A release is
+a pull request from `main` to `release` labelled `major`, `minor`, `patch` or `bumpless`; merging it
+tags the new version and publishes the release.
+
+With the `snow4flow` environment active, turn on the checks once:
+
+```bash
+pre-commit install --hook-type pre-commit --hook-type pre-push
+```
+
+They run black, isort, numpydoc, mypy and pylint on each commit, and the tests before each push.

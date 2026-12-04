@@ -5,3 +5,6 @@ build/
 dist/
 *.db
 *.db-journal
+.claude/
+.coverage
+.mypy_cache/
