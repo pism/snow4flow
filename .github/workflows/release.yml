@@ -15,4 +15,4 @@ jobs:
       release_branch: release
       develop_branch: main
     secrets:
-      USER_TOKEN: ${{ secrets.JHK_CICD_PAK }}
+      USER_TOKEN: ${{ secrets.RELEASE_PAT }}
