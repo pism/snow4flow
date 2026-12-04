@@ -8,6 +8,14 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.1]
 
+### Changed
+- The viewer opens with the ITS_LIVE ice speed switched on and CARRA2 off.
+- The viewer has a Layers list in place of the single Variable list: "CARRA2", "Ice velocity (ITS_LIVE)" and "Planning rasters" each have a switch and, when on, their own variable, colours, colour range and opacity (CARRA2 also level and date). Layers are drawn on top of each other, so ice velocity can be shown over a CARRA2 field. A click reads every layer shown: a time series for CARRA2, one value for each other layer.
+- ITS_LIVE is one layer covering Alaska, Arctic Canada North and Svalbard, read region by region as the view reaches them, instead of one entry per region. Besides the speed it offers the speed error, the x and y components and their errors.
+
+### Added
+- Viewer: "Flow lines" and "Animate flow" under "Ice velocity (ITS_LIVE)". Flow lines follow the velocity both ways from seeds spread over the moving ice; the animation carries particles along it, with trails fading toward their tails, seeded at random on moving ice and seeded anew when they grow old or leave it, as pism-terra's 3-D renderer does. The server sends the velocity of the view, turned to the map's axes, from the new `/api/flow`.
+
 ### Fixed
 - The viewer lists every catalogued CARRA2 variable. Snow depth, snow water equivalent and snow on ice were left out, because their files are on a grid slightly larger than that of the other fields (2880 x 2880 instead of 2869 x 2869) and only the most common grid was kept.
 

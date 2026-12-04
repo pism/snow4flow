@@ -108,8 +108,8 @@ each file is listed once and new downloads go to the common root.
 s4f-db serve            # then open http://127.0.0.1:8765
 ```
 
-A map of any catalogued CARRA2 variable, level and date, and of the planning rasters; click for a
-time series at a cell. Each
+A map of any catalogued CARRA2 variable, level and date, of the planning rasters and of ITS_LIVE ice
+velocity; click for a time series at a cell. Each
 region is drawn in the projection its simulations use, north-up: Alaska in EPSG:5936, Arctic Canada
 and Svalbard in EPSG:3413. The whole Arctic is drawn on CARRA2's own grid. The files are never
 reprojected: the server warps the part of the field in view into the map's projection per image.
@@ -123,12 +123,19 @@ product; picking one moves the map to its region. They are read through the file
 a whole region draws in a second or two and a close-up almost at once. Clicking a static layer
 states its value at that point. Zero ice thickness is left clear.
 
-ITS_LIVE ice speeds (120 m mosaics, v2.1) for Alaska, Arctic Canada North and Svalbard are listed
-too. They are not in the catalog: the server reads them from ITS_LIVE's bucket on AWS as needed,
-so they need a network connection and are left out when it cannot be reached. Speeds are shown only
-where ITS_LIVE's own land-ice mask has ice, in `cmg.speed` colours from 10 to 1000 m/yr to begin with.
+ITS_LIVE ice velocity (120 m mosaics, v2.1) for Alaska, Arctic Canada North and Svalbard is one layer:
+speed, its error, and the x and y components with their errors. It is not in the catalog: the server
+reads the mosaics from ITS_LIVE's bucket on AWS as the view reaches them, so it needs a network
+connection and is left out when the bucket cannot be reached. Values are shown only where ITS_LIVE's
+own land-ice mask has ice; the speed starts in `cmg.speed` colours from 10 to 1000 m/yr.
 
-"Data layer" switches the field off and on, leaving the base map and outlines.
+The side panel lists the layers: CARRA2, ice velocity and planning rasters. Each has a switch and,
+when on, its own variable, colours, colour range and opacity. They are drawn on top of each other,
+and a click reads all that are shown.
+
+Under ice velocity, "Flow lines" draws lines along the flow and "Animate flow" carries particles down
+the glaciers. The motion is sped up beyond recognition: a step is a fraction of a grid cell, longer
+on fast ice.
 
 Glacier outlines are two optional layers, RGI glacier complexes (-C-) and glaciers (-G-), each
 with its own switch. Import them once (the complexes take a couple of minutes; from a network

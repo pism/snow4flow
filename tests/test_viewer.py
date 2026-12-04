@@ -1,5 +1,6 @@
 """The viewer's web service, on the small synthetic grid."""
 
+import base64
 import io
 from pathlib import Path
 
@@ -500,6 +501,9 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
         tmp_path / "its_07_landice.tif", "w", **where, **{**profile, "dtype": "uint8", "nodata": 0}
     ) as out:
         out.write(ice, 1)
+    for name, component in (("vx", 30), ("vy", -40)):
+        with rasterio.open(tmp_path / f"its_07_{name}.tif", "w", **where, **profile) as out:
+            out.write(np.where(speed == -32767, speed, component).astype("int16"), 1)
     remote = {
         "url": str(tmp_path / "its_{region}_{field}.tif"),
         "field": "v",
@@ -515,13 +519,14 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
     client = TestClient(create_app(db))
 
     layers = [layer for layer in client.get("/api/catalog").json()["layers"] if layer["dataset"] == "its_live"]
-    assert [layer["id"] for layer in layers] == ["its_live:07:v"]  # region 01 has no file
+    assert [layer["id"] for layer in layers] == [f"its_live:{name}" for name in rasters.ITS_LIVE_VARIABLES]
+    assert layers[0]["regions"] == {"07": "Svalbard"}  # region 01 has no file
     assert (layers[0]["frequency"], layers[0]["crs"], layers[0]["units"]) == ("static", "EPSG:3413", "m year^-1")
 
     assert (layers[0]["colormap"], layers[0]["range"]) == ("cmg.speed", [10.0, 1000.0])
     assert client.get("/api/colorbar", params={"colormap": "cmg.speed"}).status_code == 200
 
-    chosen = {"dataset": "its_live", "region": "07", "product": "v2.1", "variable": "v"}
+    chosen = {"dataset": "its_live", "variable": "v"}  # every region there is, as one layer
     info = client.get("/api/field", params=chosen).json()
     assert info["vmin"] == info["vmax"] == 250.0 or info["vmin"] <= 250.0 <= info["vmax"]
 
@@ -536,6 +541,40 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
     assert at["values"] == [250.0]
     off = client.get("/api/point", params={**chosen, "x": "606600", "y": "-902000", "crs": "EPSG:3413"}).json()
     assert off["values"] == [None]
+
+    # The velocity for the flow lines: as stored where the map is in the mosaic's projection ...
+    def vectors(crs: str, bbox: str) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Ask for the velocity field of a view.
+
+        Parameters
+        ----------
+        crs : str
+            Projection of the view.
+        bbox : str
+            Its bounding box.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            The components along the view's axes.
+        """
+        answer = client.get("/api/flow", params={"bbox": bbox, "crs": crs, "width": "60", "height": "40"}).json()
+        u, v = (np.frombuffer(base64.b64decode(answer[name]), "<f4").reshape(40, 60) for name in ("u", "v"))
+        return u, v
+
+    u, v = vectors("EPSG:3413", view["bbox"])
+    assert np.isnan(u[:, :8]).all() and np.isnan(u[:, 47:]).all()  # no value, and off the ice
+    assert np.allclose(u[:, 12:43], 30.0) and np.allclose(v[:, 12:43], -40.0)
+    # ... and turned where it is in another.
+    corners = Transformer.from_crs("EPSG:3413", "EPSG:5936", always_xy=True).transform_bounds(
+        600_000.0, -904_800.0, 607_200.0, -900_000.0
+    )
+    u, v = vectors("EPSG:5936", ",".join(str(c) for c in corners))
+    moving = np.isfinite(u)
+    assert moving.any() and (v[moving] > 30.0).all()  # the two projections are about 105 degrees apart
+    # Map units per year, so the speed changes by the few per cent the two map scales differ.
+    assert np.allclose(np.hypot(u[moving], v[moving]), 50.0, rtol=0.05)
     assert client.get("/api/render", params={**chosen, **view, "region": "01"}).status_code == 404
 
 

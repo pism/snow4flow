@@ -87,6 +87,11 @@ COLORMAPS = {
     "dh": "RdBu",
     "dh_err": "magma",
     "v": "cmg.speed",
+    "v_error": "magma",
+    "vx": "RdBu_r",
+    "vy": "RdBu_r",
+    "vx_error": "magma",
+    "vy_error": "magma",
     "its_live_v": "cmg.speed",
     "its_live_vx": "RdBu_r",
     "its_live_vy": "RdBu_r",
@@ -99,11 +104,22 @@ COLORMAPS = {
     "carra2_precipitation_1990_2019": "Blues",
 }
 
+#: ITS_LIVE fields on offer and what they are called. The components are along the axes of the
+#: mosaics' own grid (EPSG:3413), not along the map's.
+ITS_LIVE_VARIABLES = {
+    "v": "Ice speed",
+    "v_error": "Ice speed error",
+    "vx": "Ice velocity, x component",
+    "vy": "Ice velocity, y component",
+    "vx_error": "Ice velocity error, x component",
+    "vy_error": "Ice velocity error, y component",
+}
+
 #: Colour range a variable starts with, in its units; anything else is fitted to the view.
 RANGES = {"v": (10.0, 1000.0), "its_live_v": (10.0, 1000.0)}
 
 #: Variables coloured around zero.
-SIGNED = ("dh", "its_live_vx", "its_live_vy")
+SIGNED = ("dh", "its_live_vx", "its_live_vy", "vx", "vy")
 
 #: Variables that are classes, not quantities: never interpolated.
 CATEGORICAL = ("land_ice_area_fraction_retreat", "ftt_mask")
@@ -241,30 +257,28 @@ class Rasters:
                 }
             )
         layers = sorted(layers, key=lambda layer: (layer["region"], layer["product"] or "", layer["variable"]))
-        for asset in self.remote_assets():
-            xmin, ymin, xmax, ymax = asset["bbox"]
-            to_geographic = Transformer.from_crs(asset["crs"], "EPSG:4326", always_xy=True)
-            place = REMOTE["regions"][asset["region_key"]]
+        remote = self.remote_assets()
+        for name, long_name in ITS_LIVE_VARIABLES.items() if remote else ():
             layers.append(
                 {
-                    "id": ":".join((ITS_LIVE, asset["region_key"], "v")),
+                    "id": ":".join((ITS_LIVE, name)),
                     "dataset": ITS_LIVE,
                     "frequency": "static",
-                    "variable": "v",
+                    "variable": name,
                     "level_type": "single",
-                    "region": asset["region_key"],
-                    "product": asset["product"],
-                    "source_name": "v",
-                    "long_name": f"ITS_LIVE ice speed, {place} (RGI {asset['region_key']})",
+                    "region": None,  # every region on offer, as one layer
+                    "product": remote[0]["product"],
+                    "source_name": name,
+                    "long_name": long_name,
                     "units": "m year^-1",
-                    "colormap": COLORMAPS["v"],
-                    "range": RANGES["v"],
+                    "colormap": COLORMAPS.get(name, "viridis"),
+                    "range": RANGES.get(name),
                     "levels": [],
                     "years": [],
                     "time_start": None,
                     "time_end": None,
-                    "crs": asset["crs"],
-                    "center": list(to_geographic.transform((xmin + xmax) / 2, (ymin + ymax) / 2)),
+                    "crs": remote[0]["crs"],
+                    "regions": {a["region_key"]: REMOTE["regions"][a["region_key"]] for a in remote},
                 }
             )
         return layers
@@ -278,7 +292,7 @@ class Rasters:
         Parameters
         ----------
         region : str
-            Region id.
+            Region id. For ITS_LIVE it may be left out, which gives every region as one layer.
         product : str
             Ice-thickness product of the run.
         variable : str
@@ -297,7 +311,13 @@ class Rasters:
             If there is no such file.
         """
         if dataset == ITS_LIVE:
-            found = [a for a in self.remote_assets() if a["region_key"] == region and variable == "v"]
+            parts = [
+                {**a, "path": REMOTE["url"].format(region=a["region_key"], field=variable), "variables": [variable]}
+                for a in self.remote_assets()
+                if variable in ITS_LIVE_VARIABLES and region in (None, "", a["region_key"])
+            ]
+            # Several regions are one layer: each is read where the view reaches it.
+            found = [{**parts[0], "parts": parts}] if parts else []
         else:
             found = self._assets(region=region or "*", product=product, variable=variable) if variable else []
         if len(found) != 1:
@@ -369,6 +389,34 @@ class Rasters:
         suitable = [i for i, factor in enumerate(factors) if factor * abs(full.res[0]) <= pixel]
         return self._source(asset, suitable[-1]) if suitable else full
 
+    @staticmethod
+    def _reaches(asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str) -> bool:
+        """
+        Tell whether a view reaches a raster.
+
+        Parameters
+        ----------
+        asset : dict
+            An asset record.
+        bbox : tuple of float
+            ``xmin, ymin, xmax, ymax`` of the view in ``crs``.
+        crs : str
+            Projection of the view.
+
+        Returns
+        -------
+        bool
+            False only when the view certainly lies outside the raster.
+        """
+        from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+
+        try:
+            left, bottom, right, top = Transformer.from_crs(crs, asset["crs"], always_xy=True).transform_bounds(*bbox)
+        except Exception:  # pylint: disable=broad-exception-caught  # a view that reaches beyond the projection
+            return True
+        xmin, ymin, xmax, ymax = asset["bbox"]
+        return right >= xmin and left <= xmax and top >= ymin and bottom <= ymax
+
     def image(
         self, asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str, width: int, height: int
     ) -> np.ndarray:
@@ -397,6 +445,14 @@ class Rasters:
         from rasterio.enums import Resampling  # pylint: disable=import-outside-toplevel
         from rasterio.transform import from_bounds  # pylint: disable=import-outside-toplevel
         from rasterio.vrt import WarpedVRT  # pylint: disable=import-outside-toplevel
+
+        if "parts" in asset:
+            merged = np.full((height, width), np.nan, dtype="float32")
+            for part in asset["parts"]:
+                if self._reaches(part, bbox, crs):
+                    values = self.image(part, bbox, crs, width, height)
+                    merged = np.where(np.isnan(merged), values, merged)
+            return merged
 
         def read(what: dict[str, Any], resampling: Any) -> tuple[np.ndarray, np.ndarray]:
             """
@@ -438,6 +494,59 @@ class Rasters:
             values[values <= 0.0] = np.nan
         return values
 
+    def flow(
+        self, bbox: tuple[float, float, float, float], crs: str, width: int, height: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Read the ITS_LIVE velocity as it appears in a map image, as vectors along the map's axes.
+
+        The mosaics hold components along the axes of their own grid. Each
+        vector is turned into the map's projection by moving its cell centre
+        along it in the mosaics' projection and seeing where that lands on the
+        map, as pism-terra does for its velocity observations.
+
+        Parameters
+        ----------
+        bbox : tuple of float
+            ``xmin, ymin, xmax, ymax`` of the image in ``crs``.
+        crs : str
+            Projection of the image.
+        width, height : int
+            Image size, pixels.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            ``u`` and ``v``: ``(height, width)`` float32 components along the
+            image's x and y axes, in map metres per year, top row first; NaN off the ice.
+
+        Raises
+        ------
+        NotAvailable
+            If the mosaics cannot be reached.
+        """
+        from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+
+        vx_asset = self.asset(None, None, "vx", dataset=ITS_LIVE)
+        vx = self.image(vx_asset, bbox, crs, width, height)
+        vy = self.image(self.asset(None, None, "vy", dataset=ITS_LIVE), bbox, crs, width, height)
+        to_source = Transformer.from_crs(crs, vx_asset["crs"], always_xy=True)
+        if to_source.source_crs == to_source.target_crs:
+            return vx, vy
+        xmin, ymin, xmax, ymax = bbox
+        x = xmin + (np.arange(width) + 0.5) * (xmax - xmin) / width
+        y = ymax - (np.arange(height) + 0.5) * (ymax - ymin) / height
+        map_x, map_y = np.meshgrid(x, y)
+        source_x, source_y = to_source.transform(map_x, map_y)
+        ice = np.isfinite(vx) & np.isfinite(vy)
+        years = 1.0  # short against any curvature of the projections
+        ahead_x, ahead_y = Transformer.from_crs(vx_asset["crs"], crs, always_xy=True).transform(
+            source_x + years * np.where(ice, vx, 0.0), source_y + years * np.where(ice, vy, 0.0)
+        )
+        u = np.where(ice, (ahead_x - map_x) / years, np.nan).astype("float32")
+        v = np.where(ice, (ahead_y - map_y) / years, np.nan).astype("float32")
+        return u, v
+
     def value(self, asset: dict[str, Any], x: float, y: float, crs: str) -> dict[str, Any]:
         """
         Read a raster at one point.
@@ -459,6 +568,17 @@ class Rasters:
         """
         from pyproj import Transformer  # pylint: disable=import-outside-toplevel
 
+        if "parts" in asset:
+            found: dict[str, Any] = {}
+            for part in asset["parts"]:
+                if self._reaches(part, (x, y, x, y), crs):
+                    found = self.value(part, x, y, crs)
+                    if found["value"] is not None:
+                        break
+            if not found:
+                longitude, latitude = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(x, y)
+                found = {"value": None, "latitude": latitude, "longitude": longitude}
+            return found
         fx, fy = Transformer.from_crs(crs, asset["crs"], always_xy=True).transform(x, y)
         longitude, latitude = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(x, y)
         import rasterio  # pylint: disable=import-outside-toplevel

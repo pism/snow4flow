@@ -22,6 +22,8 @@ The endpoints:
     Time series at a point.
 ``/api/outlines``
     Glacier complex or glacier outlines in a bounding box, as GeoJSON in the map projection.
+``/api/flow``
+    ITS_LIVE velocity vectors over a bounding box, along the map's axes, for flow lines.
 ``/api/colorbar``
     PNG strip of a colour map, for the legend.
 """
@@ -69,6 +71,9 @@ TOLERANCE = {"daily": pd.Timedelta(hours=36), "monthly": pd.Timedelta(days=20)}
 
 #: Largest image side served, pixels.
 MAX_PIXELS = 4096
+
+#: Largest side of a velocity field sent for the flow lines, pixels.
+MAX_FLOW_PIXELS = 512
 
 #: Projections a map may be drawn in besides CARRA2's own: the ones the regional simulations
 #: use. Fields stay on the CARRA2 grid and are warped into these when drawn.
@@ -967,7 +972,15 @@ def create_app(db: str | Path | None = None) -> Starlette:
             bbox = box(request) or tuple(asset["bbox"])
             crs = view_crs(request) if box(request) else asset["crs"]
             vmin, vmax = planning_range(asset, bbox, crs)
-            units = next((l["units"] for l in viewer.rasters.layers() if l["variable"] == asset["variables"][0]), None)
+            units = next(
+                (
+                    layer["units"]
+                    for layer in viewer.rasters.layers()
+                    if (layer["dataset"], layer["variable"])
+                    == (asset.get("dataset", s4f_planning.NAME), asset["variables"][0])
+                ),
+                None,
+            )
             return JSONResponse({"time": None, "vmin": vmin, "vmax": vmax, "units": units})
         covered = native_box(box(request), param(request, "crs"))
         entry = viewer.field(*selection(request), covered)
@@ -1069,6 +1082,45 @@ def create_app(db: str | Path | None = None) -> Starlette:
         except FileNotFoundError as error:
             return JSONResponse({"error": str(error)}, status_code=404)
 
+    def flow(request: Request) -> Response:
+        """
+        Serve ``/api/flow``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            The ITS_LIVE velocity over a bounding box as JSON: ``width``, ``height``,
+            ``bbox``, the components ``u`` and ``v`` along the map's axes (base64 of
+            little-endian float32, row by row from the top, NaN off the ice) and
+            ``fast``, the speed that only the fastest 2 % of the ice exceeds, m/yr.
+        """
+        import base64  # pylint: disable=import-outside-toplevel
+
+        bbox = box(request)
+        if bbox is None:
+            raise ValueError("bbox is required")
+        width = min(int(required(request, "width", "256")), MAX_FLOW_PIXELS)
+        height = min(int(required(request, "height", "256")), MAX_FLOW_PIXELS)
+        u, v = viewer.rasters.flow(bbox, view_crs(request), width, height)
+        speed = np.hypot(u, v)
+        moving = speed[np.isfinite(speed)]
+        return JSONResponse(
+            {
+                "width": width,
+                "height": height,
+                "bbox": list(bbox),
+                "fast": float(np.percentile(moving, 98)) if moving.size else 0.0,
+                "u": base64.b64encode(u.astype("<f4").tobytes()).decode("ascii"),
+                "v": base64.b64encode(v.astype("<f4").tobytes()).decode("ascii"),
+            },
+            headers={"Cache-Control": "max-age=3600"},
+        )
+
     def colorbar(request: Request) -> Response:
         """
         Serve ``/api/colorbar``.
@@ -1114,6 +1166,7 @@ def create_app(db: str | Path | None = None) -> Starlette:
             Route("/api/render", guarded(render)),
             Route("/api/point", guarded(point)),
             Route("/api/outlines", guarded(outlines)),
+            Route("/api/flow", guarded(flow)),
             Route("/api/colorbar", guarded(colorbar)),
             Mount("/static", StaticFiles(directory=STATIC)),
         ]
