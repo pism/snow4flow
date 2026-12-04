@@ -26,15 +26,32 @@ from .conftest import NX, NY, days, write_cds_file
     ],
 )
 def test_file_pattern(name, variables, digest, year):
+    """
+    Check that file names are taken apart into variables, request digest and year.
+
+    Parameters
+    ----------
+    name : str
+        File name.
+    variables : str
+        Variable part of the name.
+    digest : str or None
+        Request digest in the name; None for a legacy name without one.
+    year : str
+        Year in the name.
+    """
     match = carra2.FILE_PATTERN.match(name)
+    assert match is not None
     assert (match["variables"], match["hash"], match["year"]) == (variables, digest, year)
 
 
 def test_file_pattern_rejects_partial_downloads():
+    """Check that the name of a partial download is not taken for a file."""
     assert carra2.FILE_PATTERN.match("_cds_reanalysis-pan-carra-means_temperature_c16dd222_2002.part.nc") is None
 
 
 def test_grid_constants_match_pism_terra():
+    """Check that the grid constants are those of pism-terra."""
     s4f = pytest.importorskip("pism_terra.glacier.s4f_carra2")
     climate = pytest.importorskip("pism_terra.glacier.climate")
     assert (carra2.GRID_SPACING, carra2.GRID_ORIGIN, carra2.GRID_SIZE) == (
@@ -47,6 +64,16 @@ def test_grid_constants_match_pism_terra():
 
 
 def test_ingest_is_incremental(cache: Path, tmp_path: Path):
+    """
+    Check that ingesting again only records what was added, replaced or removed.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     db = tmp_path / "snow4flow.db"
     with Catalog(db) as catalog:
         assert carra2.ingest(catalog, cache) == {"added": 6, "unchanged": 0, "failed": 0, "removed": 0}
@@ -62,6 +89,16 @@ def test_ingest_is_incremental(cache: Path, tmp_path: Path):
 
 
 def test_records(cache: Path, tmp_path: Path):
+    """
+    Check what is recorded of complete, partial, legacy and static files.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     with Catalog(tmp_path / "snow4flow.db") as catalog:
         carra2.ingest(catalog, cache, root="test")
         assets = {Path(a["relpath"]).name: a for a in catalog.select_assets(dataset="carra2")}
@@ -83,6 +120,16 @@ def test_records(cache: Path, tmp_path: Path):
 
 
 def test_requests_are_identified(cache: Path, tmp_path: Path):
+    """
+    Check that a file is matched to the request it came from by its digest.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     pytest.importorskip("pism_terra.glacier.s4f_carra2")
     with Catalog(tmp_path / "snow4flow.db") as catalog:
         carra2.ingest(catalog, cache)
@@ -93,6 +140,16 @@ def test_requests_are_identified(cache: Path, tmp_path: Path):
 
 
 def test_coverage(cache: Path, tmp_path: Path):
+    """
+    Check the table of years covered per variable and level split.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     with Catalog(tmp_path / "snow4flow.db") as catalog:
         carra2.ingest(catalog, cache)
         table = carra2.coverage(catalog, last_year=2002)
@@ -103,6 +160,16 @@ def test_coverage(cache: Path, tmp_path: Path):
 
 
 def test_query_and_open(cache: Path, tmp_path: Path):
+    """
+    Check that a query finds the files and opens them as one lazy data set.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     db = tmp_path / "snow4flow.db"
     with Catalog(db) as catalog:
         carra2.ingest(catalog, cache)
@@ -130,6 +197,16 @@ def test_query_and_open(cache: Path, tmp_path: Path):
 
 
 def test_duplicate_years_use_one_file(cache: Path, tmp_path: Path):
+    """
+    Check that of two files of the same year the one with a request digest is used.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
     stem = "_cds_reanalysis-pan-carra-means_2m_temperature"
     write_cds_file(cache / "old" / f"{stem}_2000.nc", ["t2m"], days(2000), value=5.0)
     write_cds_file(cache / "2m_temperature" / f"{stem}_8924a312_2000.nc", ["t2m"], days(2000), value=7.0)

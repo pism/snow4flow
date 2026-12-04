@@ -4,11 +4,20 @@ A catalog of, and access layer to, Snow4Flow data sets. Data files stay where th
 as they were delivered; a SQLite catalog records what each file holds so it can be found,
 checked for gaps and opened lazily.
 
-So far: the CARRA2 files downloaded from the CDS (daily and monthly, single and pressure levels).
+So far: the CARRA2 files downloaded from the CDS (daily and monthly, single and pressure levels)
+and the Snow4Flow planning rasters (surface, ice thickness, bed and observations).
 
 ## Install
 
-Into the environment that has `pism-terra`:
+A conda environment `snow4flow` with everything needed, including `pism-terra` (from the main
+branch on GitHub) and this package in editable mode:
+
+```bash
+conda env create -f environment.yml
+conda activate snow4flow
+```
+
+Or, into an environment that already has `pism-terra`:
 
 ```bash
 pip install --no-deps -e .
@@ -55,6 +64,31 @@ s4f-db root carra2-monthly /path/to/monthly
 s4f-db carra2 update --frequency monthly --root carra2-monthly
 ```
 
+## Planning products (surface, ice thickness, bed)
+
+The rasters written by pism-terra's `pism-s4f-planning`: one cloud-optimised GeoTIFF per variable
+on a 100 m grid in the region's projection (EPSG:5936 for Alaska, EPSG:3413 for Arctic Canada and
+Svalbard). Thickness and bed depend on the ice-thickness product a run was configured with, so
+keep one output folder per product and catalogue their parent:
+
+```bash
+s4f-db ingest s4f_planning ~/storstrommen/terra/s4f/ingest     # holds maffezzoli/ and frank/
+s4f-db list --dataset s4f_planning --product frank
+```
+
+Each file is recorded with its region, projection, grid and product; the product is the name of
+the folder that holds the region folder, or `--product`. Like every `ingest`, it can be re-run
+while runs are still writing: new files are added, files still being written are reported and
+picked up next time.
+
+```python
+ds = db.query(dataset="s4f_planning", region="S4F_target_01", product="maffezzoli").to_xarray()
+ds["bed"]        # lazy, x/y in EPSG:5936, y ascending; ds.rio.crs is set
+```
+
+Thickness and bed need `product=`; the surface is the same in every run and does not. It is the
+Copernicus GLO-90 DEM resampled to the grid, in EGM2008 heights, with water and gaps set to 0.
+
 ## One common location
 
 ```bash
@@ -68,6 +102,46 @@ touched. It can be interrupted and run again; files already there with the right
 `--drop-old-roots` then removes the fully copied old roots from the catalog (not from disk), so
 each file is listed once and new downloads go to the common root.
 
+## Viewer
+
+```bash
+s4f-db serve            # then open http://127.0.0.1:8765
+```
+
+A map of any catalogued CARRA2 variable, level and date, and of the planning rasters; click for a
+time series at a cell. Each
+region is drawn in the projection its simulations use, north-up: Alaska in EPSG:5936, Arctic Canada
+and Svalbard in EPSG:3413. The whole Arctic is drawn on CARRA2's own grid. The files are never
+reprojected: the server warps the part of the field in view into the map's projection per image.
+
+Only the storage chunks a view touches are read and they are kept in memory (about 2.7 GB at most;
+`S4F_VIEWER_CACHE` sets the number of chunks), so a first look at an area and period is slow and
+everything near it is fast.
+
+Catalogued planning rasters appear in the variable list, grouped by region and ice-thickness
+product; picking one moves the map to its region. They are read through the files' overviews, so
+a whole region draws in a second or two and a close-up almost at once. Clicking a static layer
+states its value at that point. Zero ice thickness is left clear.
+
+ITS_LIVE ice speeds (120 m mosaics, v2.1) for Alaska, Arctic Canada North and Svalbard are listed
+too. They are not in the catalog: the server reads them from ITS_LIVE's bucket on AWS as needed,
+so they need a network connection and are left out when it cannot be reached. Speeds are shown only
+where ITS_LIVE's own land-ice mask has ice, in `cmg.speed` colours from 10 to 1000 m/yr to begin with.
+
+"Data layer" switches the field off and on, leaving the base map and outlines.
+
+Glacier outlines are two optional layers, RGI glacier complexes (-C-) and glaciers (-G-), each
+with its own switch. Import them once (the complexes take a couple of minutes; from a network
+share, copy the file to a local disk first):
+
+```bash
+s4f-db outlines complexes /path/to/s4f_c.fgb
+s4f-db outlines glaciers /path/to/s4f_g.gpkg
+```
+
+That writes small copies in the map projection at several levels of detail to `outlines/` beside
+the catalog; the sources are not changed.
+
 The catalog lives at `$S4F_DATABASE_DIR/snow4flow.db`, or `~/.local/share/snow4flow/snow4flow.db`;
 `--db` overrides it.
 
@@ -76,6 +150,8 @@ The catalog lives at `$S4F_DATABASE_DIR/snow4flow.db`, or `~/.local/share/snow4f
 - `snow4flow_db/catalog.py` - SQLite schema and queries. Files are stored as root + relative path,
   so relocating data (for instance to S3) changes one row in `roots`.
 - `snow4flow_db/drivers/` - one module per data set: how to recognise, describe and open its files.
+- `snow4flow_db/outlines.py` - glacier outlines for the viewer.
+- `snow4flow_db/viewer/` - the web service and the map page.
 - `snow4flow_db/database.py` - `Database.query(...)` and `QueryResult`.
 - `snow4flow_db/cli.py` - the `s4f-db` command.
 
@@ -84,3 +160,18 @@ The catalog lives at `$S4F_DATABASE_DIR/snow4flow.db`, or `~/.local/share/snow4f
 ```bash
 python -m pytest
 ```
+
+## Development
+
+Work on `dev` (or a branch of your own) and open a pull request to `main`; `main` and `release`
+do not take direct pushes. A pull request to `main` must add a line to `CHANGELOG.md`. A release is
+a pull request from `main` to `release` labelled `major`, `minor`, `patch` or `bumpless`; merging it
+tags the new version and publishes the release.
+
+With the `snow4flow` environment active, turn on the checks once:
+
+```bash
+pre-commit install --hook-type pre-commit --hook-type pre-push
+```
+
+They run black, isort, numpydoc, mypy and pylint on each commit, and the tests before each push.

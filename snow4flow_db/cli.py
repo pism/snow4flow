@@ -6,13 +6,14 @@ import argparse
 import logging
 import shutil
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import pandas as pd
 
 from snow4flow_db.catalog import Catalog, default_db_path
 from snow4flow_db.consolidate import consolidate
-from snow4flow_db.drivers import DRIVERS, carra2, carra2_fetch
+from snow4flow_db.drivers import DRIVERS, carra2, carra2_fetch, s4f_planning
+from snow4flow_db.outlines import KINDS, import_outlines, outlines_dir
 
 
 def _size(n_bytes: float) -> str:
@@ -27,9 +28,11 @@ def _size(n_bytes: float) -> str:
     Returns
     -------
     str
-        The size in GB or TB.
+        The size in MB, GB or TB.
     """
-    return f"{n_bytes / 1e12:.2f} TB" if n_bytes >= 1e12 else f"{n_bytes / 1e9:.1f} GB"
+    if n_bytes >= 1e12:
+        return f"{n_bytes / 1e12:.2f} TB"
+    return f"{n_bytes / 1e9:.1f} GB" if n_bytes >= 1e8 else f"{n_bytes / 1e6:.0f} MB"
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -66,7 +69,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         Exit status: 1 if any file could not be read.
     """
     with Catalog(args.db) as catalog:
-        counts = DRIVERS[args.dataset].ingest(catalog, args.directory, root=args.root, prune=not args.no_prune)
+        options: dict[str, Any] = {"root": args.root, "prune": not args.no_prune}
+        if args.product:
+            if args.dataset != s4f_planning.NAME:
+                print(f"--product only applies to {s4f_planning.NAME}")
+                return 1
+            options["product"] = args.product
+        counts = DRIVERS[args.dataset].ingest(catalog, args.directory, **options)
     print(", ".join(f"{v} {k}" for k, v in counts.items()))
     return 1 if counts["failed"] else 0
 
@@ -90,8 +99,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         for name, location in catalog.roots().items():
             print(f"root {name}: {location}")
         for dataset in catalog.datasets():
-            span = f"{(dataset['time_start'] or '')[:10]} to {(dataset['time_end'] or '')[:10]}"
-            print(f"\n{dataset['name']}: {dataset['n_assets']} files, {_size(dataset['total_size'])}, {span}")
+            span = f", {dataset['time_start'][:10]} to {dataset['time_end'][:10]}" if dataset["time_start"] else ""
+            print(f"\n{dataset['name']}: {dataset['n_assets']} files, {_size(dataset['total_size'])}{span}")
         table = carra2.coverage(catalog, last_year=args.last_year)
         if len(table):
             print("\nCARRA2 coverage on the full grid (# complete, + partial, . missing):")
@@ -102,6 +111,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"{'':{width}s}  {decades}\n{'':{width}s}  {digits}")
             for label, (_, row) in zip(labels, table.iterrows()):
                 print(f"{label:{width}s}  {''.join(row)}")
+        runs = s4f_planning.coverage(catalog)
+        if runs:
+            print("\nPlanning products (region, ice-thickness product, grid):")
+            for run in runs:
+                ny, nx = run["grid_shape"].split("x")
+                print(f"  {run['region']}  {run['product']}  {run['crs']}  {nx} x {ny}  {_size(run['size'])}")
+                print(f"    {' '.join(run['variables'])}")
         assets = catalog.select_assets(region="*")
         notes: dict[str, int] = {}
         for asset in assets:
@@ -140,6 +156,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             level_type=args.level_type,
             time=(args.start, args.end) if args.start or args.end else None,
             region=args.region,
+            product=args.product,
         )
     rows = [
         {
@@ -147,6 +164,8 @@ def cmd_list(args: argparse.Namespace) -> int:
             "level": a["level_type"],
             "variables": " ".join(a["variables"]),
             "year": a["year"],
+            "region": a["region_key"],
+            "product": a["product"],
             "size": _size(a["size"]),
             "path": a["path"],
         }
@@ -209,14 +228,14 @@ def cmd_consolidate(args: argparse.Namespace) -> int:
     return 1 if result["failed"] else 0
 
 
-def cmd_carra2_requests(args: argparse.Namespace) -> int:
+def cmd_carra2_requests(_args: argparse.Namespace) -> int:
     """
     Print the CDS requests the database is built from.
 
     Parameters
     ----------
-    args : argparse.Namespace
-        Parsed arguments.
+    _args : argparse.Namespace
+        Parsed arguments; not used.
 
     Returns
     -------
@@ -312,9 +331,55 @@ def cmd_carra2_fetch(args: argparse.Namespace) -> int:
             return 1
         result = carra2_fetch.run(catalog, tasks, root=args.root, max_workers=args.max_workers)
     print(f"\n{len(result['downloaded'])} files downloaded, {len(result['kept'])} refreshes brought nothing new")
-    for name, error in result["failed"].items():
-        print(f"FAILED {name}: {error}")
+    for name, reason in result["failed"].items():
+        print(f"FAILED {name}: {reason}")
     return 1 if result["failed"] else 0
+
+
+def cmd_outlines(args: argparse.Namespace) -> int:
+    """
+    Import glacier outlines for the viewer.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments.
+
+    Returns
+    -------
+    int
+        Exit status.
+    """
+    source = Path(args.file).expanduser()
+    if not source.is_file():
+        print(f"{source} is not a file")
+        return 1
+    written = import_outlines(args.kind, source, outlines_dir(args.db))
+    print(f"{args.kind}: {written['features']} outlines, {written['size'] / 1e6:.0f} MB, in {written['path']}")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """
+    Run the browser viewer.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments.
+
+    Returns
+    -------
+    int
+        Exit status.
+    """
+    import uvicorn  # pylint: disable=import-outside-toplevel
+
+    from snow4flow_db.viewer import create_app  # pylint: disable=import-outside-toplevel
+
+    print(f"Snow4Flow viewer at http://{args.host}:{args.port}")
+    uvicorn.run(create_app(args.db), host=args.host, port=args.port, log_level="info" if args.verbose else "warning")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -336,16 +401,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true", help="log each file as it is catalogued")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    commands.add_parser("init", help="create the catalog").set_defaults(run=cmd_init)
+    commands.add_parser("init", help="create the catalog, or bring an older one up to date").set_defaults(run=cmd_init)
 
     ingest = commands.add_parser("ingest", help="catalogue files in place")
     ingest.add_argument("dataset", choices=sorted(DRIVERS))
     ingest.add_argument("directory", help="directory to search recursively")
     ingest.add_argument("--root", default=None, help="name for this storage root (default: derived from the directory)")
     ingest.add_argument("--no-prune", action="store_true", help="keep catalog rows of files that have disappeared")
+    ingest.add_argument(
+        "--product",
+        default=None,
+        help=f"{s4f_planning.NAME} only: ice-thickness product of the run (default: the name of its folder)",
+    )
     ingest.set_defaults(run=cmd_ingest)
 
-    status = commands.add_parser("status", help="show roots, data sets and CARRA2 year coverage")
+    status = commands.add_parser("status", help="show roots, data sets, CARRA2 year coverage and planning products")
     status.add_argument("--last-year", type=int, default=None, help="last year column of the coverage table")
     status.set_defaults(run=cmd_status)
 
@@ -357,6 +427,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     listing.add_argument("--start", default=None, help="ISO date or year")
     listing.add_argument("--end", default=None, help="ISO date or year")
     listing.add_argument("--region", default="*", help="RGI id or S4F target (default: all files)")
+    listing.add_argument("--product", default=None, help="ice-thickness product of a planning run")
     listing.set_defaults(run=cmd_list)
 
     root = commands.add_parser("root", help="add a storage root, or point an existing one at a new directory")
@@ -391,11 +462,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         sub.add_argument("--frequency", choices=["daily", "monthly", "static"], default=None)
         sub.add_argument("--level-type", choices=["single", "pressure"], default=None)
         sub.add_argument("--request", action="append", default=None, help="request name (repeatable); see `requests`")
-        sub.add_argument("--root", default=None, help="storage root to download into (default: where such files are)")
+        sub.add_argument(
+            "--root",
+            default=None,
+            help="storage root to download into, by name or directory (default: where such files are)",
+        )
         sub.add_argument("--max-workers", type=int, default=5, help="concurrent CDS jobs per request")
         sub.add_argument("--dry-run", action="store_true", help="show what would be downloaded and stop")
         sub.add_argument("--ignore-space", action="store_true", help="download even if the estimate exceeds free space")
         sub.set_defaults(run=cmd_carra2_fetch)
+
+    outlines = commands.add_parser("outlines", help="import glacier outlines for the viewer")
+    outlines.add_argument("kind", choices=list(KINDS), help="RGI -C- glacier complexes or -G- glaciers")
+    outlines.add_argument("file", help="vector file with an rgi_id column, e.g. s4f_c.fgb or s4f_g.gpkg")
+    outlines.set_defaults(run=cmd_outlines)
+
+    serve = commands.add_parser("serve", help="run the browser viewer")
+    serve.add_argument("--host", default="127.0.0.1", help="address to listen on")
+    serve.add_argument("--port", type=int, default=8765)
+    serve.set_defaults(run=cmd_serve)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(message)s")

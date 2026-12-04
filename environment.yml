@@ -1,0 +1,90 @@
+# Conda environment for snow4flow-db. Create it from this folder:
+#
+#   conda env create -f environment.yml
+#   conda activate snow4flow
+#
+name: snow4flow
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - git  # pip fetches pism-terra from GitHub
+  # snow4flow-db
+  - dask
+  - geopandas
+  - h5netcdf
+  - matplotlib
+  - numpy
+  - pandas
+  - pillow
+  - pyogrio
+  - pyproj
+  - rasterio
+  - rioxarray
+  - shapely
+  - starlette
+  - uvicorn
+  - xarray
+  # pism-terra's requirements, from conda-forge so that pip does not build them.
+  # awscrt and awscli are left out on purpose: conda-forge's builds of them cannot be
+  # reconciled with the current GDAL and Arrow builds, and the solver never finishes.
+  # awscrt comes from PyPI below; install the AWS command line separately if you need it.
+  - boto3
+  - botocore
+  - python-cdo
+  - cf_xarray
+  - cfgrib
+  - cftime
+  - cmap
+  - cmcrameri
+  - cmweather
+  - distributed
+  - dem_stitcher
+  - earthaccess
+  - ecmwf-datastores-client
+  - geocube
+  - h5py
+  - hdf5
+  - jinja2
+  - joblib
+  - libgdal-core
+  - libgdal-hdf5
+  - libgdal-netcdf
+  - nc-time-axis
+  - nco
+  - netCDF4
+  - openpyxl
+  - pint-xarray
+  - pyamg
+  - pyarrow
+  - pydantic
+  - pyfiglet
+  - requests
+  - s3fs
+  - salib
+  - scikit-learn
+  - scipy
+  - seaborn
+  - threadpoolctl
+  - toml
+  - tqdm
+  - xarray-regrid
+  - zarr
+  # development and testing
+  - black
+  - httpx
+  - isort
+  - pre-commit
+  - pylint
+  - pytest
+  - pytest-cov
+  - setuptools_scm>=6.2
+  - pip:
+      # project colormaps ("cmg.speed", ...); on PyPI, not on conda-forge
+      - cmglaciology
+      # boto3's CRT extra, needed by pism-terra; see the note above
+      - awscrt
+      - pism-terra @ git+https://github.com/pism/pism-terra@main
+      # this package, editable
+      - -e .

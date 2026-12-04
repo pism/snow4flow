@@ -384,7 +384,7 @@ def ingest(catalog: Catalog, directory: str | Path, root: str | None = None, pru
         counts["added"] += 1
         logger.info("catalogued %s", relpath)
     if prune:
-        counts["removed"] = catalog.remove_missing(root, present)
+        counts["removed"] = catalog.remove_missing(root, present, dataset_id=dataset_id)
     catalog.commit()
     return counts
 
