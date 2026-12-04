@@ -17,7 +17,7 @@ from snow4flow_db.outlines import import_outlines, outlines_dir
 from snow4flow_db.viewer import api, create_app
 from snow4flow_db.viewer.api import _chunk_around, _tiles
 
-from .conftest import NX, NY
+from .conftest import NX, NY, days, write_cds_file
 from .test_s4f_planning import REGION, write_product
 
 
@@ -537,3 +537,36 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
     off = client.get("/api/point", params={**chosen, "x": "606600", "y": "-902000", "crs": "EPSG:3413"}).json()
     assert off["values"] == [None]
     assert client.get("/api/render", params={**chosen, **view, "region": "01"}).status_code == 404
+
+
+def test_fields_on_another_grid_are_layers_too(cache, tmp_path):
+    """
+    A variable whose files are on a grid of their own, like CARRA2's snow fields, is listed and drawn.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    stem = "_cds_reanalysis-pan-carra-means"
+    write_cds_file(
+        cache / "snow_depth" / f"{stem}_snow_depth_0c19ef09_2000.nc", ["sde"], days(2000), value=2.5, extra=3
+    )
+    db = tmp_path / "snow4flow.db"
+    with Catalog(db) as catalog:
+        carra2.ingest(catalog, cache)
+    client = TestClient(create_app(db))
+
+    described = client.get("/api/catalog").json()
+    layers = {layer["id"]: layer for layer in described["layers"]}
+    assert layers["daily:sde:single"]["years"] == [2000]
+    assert "daily:t:pressure" in layers  # the fields on the main grid are still there
+
+    chosen = {"frequency": "daily", "variable": "sde", "date": "2000-01-10"}
+    info = client.get("/api/field", params=chosen).json()
+    assert info["vmin"] == 2.5  # a constant field; the upper limit is padded
+    left, bottom, right, top = described["extent"]
+    view = {"bbox": f"{left},{bottom},{right},{top}", "width": "64", "height": "64"}
+    assert client.get("/api/render", params={**chosen, **view}).status_code == 200

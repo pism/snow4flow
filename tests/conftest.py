@@ -19,6 +19,7 @@ def write_cds_file(
     times: pd.DatetimeIndex | None,
     levels: list[float] | None = None,
     value: float = 1.0,
+    extra: int = 0,
 ) -> Path:
     """
     Write a small file laid out like a CDS CARRA2 download.
@@ -35,17 +36,21 @@ def write_cds_file(
         Pressure levels, hPa.
     value : float, default 1.0
         Base value of the fields; the level (if any) is added to it.
+    extra : int, default 0
+        Cells added to each side length of the grid, as for CARRA2's snow fields,
+        which come on a slightly larger grid than the rest.
 
     Returns
     -------
     pathlib.Path
         ``path``.
     """
-    x = carra2.GRID_ORIGIN + carra2.GRID_SPACING * (100 + np.arange(NX))
-    y = carra2.GRID_ORIGIN + carra2.GRID_SPACING * (200 + np.arange(NY))
+    nx, ny = NX + extra, NY + extra
+    x = carra2.GRID_ORIGIN + carra2.GRID_SPACING * (100 + np.arange(nx))
+    y = carra2.GRID_ORIGIN + carra2.GRID_SPACING * (200 + np.arange(ny))
     lon, lat = Transformer.from_crs(carra2.PROJ, "EPSG:4326", always_xy=True).transform(*np.meshgrid(x, y))
     coords: dict = {"latitude": (("y", "x"), lat), "longitude": (("y", "x"), lon), "step": 0.0}
-    dims, shape = ["y", "x"], [NY, NX]
+    dims, shape = ["y", "x"], [ny, nx]
     if levels:
         coords["isobaricInhPa"] = ("isobaricInhPa", levels)
         dims, shape = ["isobaricInhPa", *dims], [len(levels), *shape]

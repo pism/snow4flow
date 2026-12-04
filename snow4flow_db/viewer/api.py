@@ -326,13 +326,16 @@ class Viewer:
         Returns
         -------
         list of dict
-            Asset records on the grid most files share.
+            Asset records. With a ``variable`` filter, only those on the grid
+            most of that variable's files share.
         """
         # A connection per call: sqlite connections must not cross threads.
         with Catalog(self.db, readonly=True) as catalog:
             assets = catalog.select_assets(dataset=carra2.NAME, **filters)
-        if not assets:
-            return []
+        if not assets or "variable" not in filters:
+            # Without a variable this is the list of everything on offer. The snow and
+            # runoff fields come on a slightly larger grid than the rest and belong in it.
+            return assets
         shapes = [a["grid_shape"] for a in assets]
         common = max(set(shapes), key=shapes.count)
         return [a for a in assets if a["grid_shape"] == common]
@@ -388,7 +391,8 @@ class Viewer:
             out.append(layer)
         extent = None
         if assets:
-            x, y = self._axes(assets[0])
+            full = f"{carra2.GRID_SIZE}x{carra2.GRID_SIZE}"
+            x, y = self._axes(next((a for a in assets if a["grid_shape"] == full), assets[0]))
             half = carra2.GRID_SPACING / 2
             extent = [float(x[0] - half), float(y[0] - half), float(x[-1] + half), float(y[-1] + half)]
         return {

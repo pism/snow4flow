@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://www.python.org/dev/peps/pep-0440/)
 and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1]
+
+### Fixed
+- The viewer lists every catalogued CARRA2 variable. Snow depth, snow water equivalent and snow on ice were left out, because their files are on a grid slightly larger than that of the other fields (2880 x 2880 instead of 2869 x 2869) and only the most common grid was kept.
+
 ## [0.1.0]
 
 ### Added
