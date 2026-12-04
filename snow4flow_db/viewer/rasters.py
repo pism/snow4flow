@@ -28,12 +28,14 @@ logger = logging.getLogger(__name__)
 ITS_LIVE = "its_live"
 
 #: ITS_LIVE regional mosaics of ice speed (120 m, v2.1), read from AWS: where they are,
-#: which version, and the RGI regions on offer. Empty ``regions`` turns the layers off.
+#: which version, the land-ice mask that goes with them, and the RGI regions on offer. Empty ``regions`` turns the layers off.
 REMOTE = {
     "url": (
         "https://its-live-data.s3.amazonaws.com/velocity_mosaic/v2.1/static/cog/"
-        "ITS_LIVE_velocity_120m_RGI{region}A_0000_V02.1_v.tif"
+        "ITS_LIVE_velocity_120m_RGI{region}A_0000_V02.1_{field}.tif"
     ),
+    "field": "v",  # ice speed
+    "mask": "landice",  # 1 over glacier ice; speeds elsewhere are not shown
     "product": "v2.1",
     "regions": {"01": "Alaska", "03": "Arctic Canada North", "07": "Svalbard and Jan Mayen"},
 }
@@ -58,8 +60,8 @@ COLORMAPS = {
     "thickness": "viridis",
     "dh": "RdBu",
     "dh_err": "magma",
-    "v": "magma",
-    "its_live_v": "magma",
+    "v": "cmg.speed",
+    "its_live_v": "cmg.speed",
     "its_live_vx": "RdBu_r",
     "its_live_vy": "RdBu_r",
     "its_live_vx_error": "magma",
@@ -70,6 +72,9 @@ COLORMAPS = {
     "carra2_snowfall_1990_2019": "Blues",
     "carra2_precipitation_1990_2019": "Blues",
 }
+
+#: Colour range a variable starts with, in its units; anything else is fitted to the view.
+RANGES = {"v": (10.0, 1000.0), "its_live_v": (10.0, 1000.0)}
 
 #: Variables coloured around zero.
 SIGNED = ("dh", "its_live_vx", "its_live_vy")
@@ -137,7 +142,7 @@ class Rasters:
         for region in REMOTE["regions"]:
             if region in self._remote or time.monotonic() - self._failed.get(region, -RETRY_AFTER) < RETRY_AFTER:
                 continue
-            url = REMOTE["url"].format(region=region)
+            url = REMOTE["url"].format(region=region, field=REMOTE["field"])
             try:
                 with self._lock, rasterio.Env(**REMOTE_OPTIONS):
                     source = self._source({"path": url})
@@ -145,6 +150,7 @@ class Rasters:
                     self._remote[region] = {
                         "dataset": ITS_LIVE,
                         "path": url,
+                        "mask": REMOTE["url"].format(region=region, field=REMOTE["mask"]),
                         "variables": ["v"],
                         "region_key": region,
                         "product": REMOTE["product"],
@@ -165,7 +171,8 @@ class Rasters:
         list of dict
             One layer per region, ice-thickness product and variable, shaped
             like the CARRA2 layers of the viewer's catalog, with ``region``,
-            ``product``, the file's ``crs`` and its ``center`` (longitude, latitude).
+            ``product``, the file's ``crs``, its ``center`` (longitude, latitude) and the
+            colour ``range`` it starts with, if it has one.
         """
         from pyproj import Transformer  # pylint: disable=import-outside-toplevel
 
@@ -190,6 +197,7 @@ class Rasters:
                     "long_name": info.get("long_name") or name,
                     "units": info.get("units"),
                     "colormap": COLORMAPS.get(name, "viridis"),
+                    "range": RANGES.get(name),
                     "levels": [],
                     "years": [],
                     "time_start": None,
@@ -216,6 +224,7 @@ class Rasters:
                     "long_name": f"ITS_LIVE ice speed, {place} (RGI {asset['region_key']})",
                     "units": "m year^-1",
                     "colormap": COLORMAPS["v"],
+                    "range": RANGES["v"],
                     "levels": [],
                     "years": [],
                     "time_start": None,
@@ -347,27 +356,34 @@ class Rasters:
         -------
         numpy.ndarray
             ``(height, width)`` float32, top row first; NaN outside the raster,
-            where it has no value, and where a :data:`ZERO_IS_EMPTY` variable is 0.
+            where it has no value, where a :data:`ZERO_IS_EMPTY` variable is 0 and
+            outside the asset's ``mask`` file, if it has one.
         """
         import rasterio  # pylint: disable=import-outside-toplevel
         from rasterio.enums import Resampling  # pylint: disable=import-outside-toplevel
         from rasterio.transform import from_bounds  # pylint: disable=import-outside-toplevel
         from rasterio.vrt import WarpedVRT  # pylint: disable=import-outside-toplevel
 
-        categorical = asset["variables"][0] in CATEGORICAL
-        with self._lock, rasterio.Env(**REMOTE_OPTIONS):
-            source = self._overview(asset, bbox, crs, width)
+        def read(what: dict[str, Any], resampling: Any) -> tuple[np.ndarray, np.ndarray]:
+            source = self._overview(what, bbox, crs, width)
             with WarpedVRT(
                 source,
                 crs=crs,
                 transform=from_bounds(*bbox, width, height),
                 width=width,
                 height=height,
-                resampling=Resampling.nearest if categorical else Resampling.bilinear,
+                resampling=resampling,
                 add_alpha=True,
             ) as vrt:
-                values = vrt.read(1, out_dtype="float32")
-                covered = vrt.read(vrt.count) > 0  # the alpha band: where the raster has a value
+                # The alpha band says where the raster has a value.
+                return vrt.read(1, out_dtype="float32"), vrt.read(vrt.count) > 0
+
+        categorical = asset["variables"][0] in CATEGORICAL
+        with self._lock, rasterio.Env(**REMOTE_OPTIONS):
+            values, covered = read(asset, Resampling.nearest if categorical else Resampling.bilinear)
+            if asset.get("mask"):
+                mask, known = read({"path": asset["mask"]}, Resampling.nearest)
+                covered &= known & (mask == 1)
         values[~covered] = np.nan
         if asset["variables"][0] in ZERO_IS_EMPTY:
             values[values <= 0.0] = np.nan
@@ -389,7 +405,7 @@ class Rasters:
         Returns
         -------
         dict
-            ``value`` (None outside the raster or where it has no value) and the
+            ``value`` (None outside the raster, where it has no value or outside its mask) and the
             point's ``latitude`` and ``longitude``.
         """
         from pyproj import Transformer  # pylint: disable=import-outside-toplevel
@@ -401,5 +417,9 @@ class Rasters:
         with self._lock, rasterio.Env(**REMOTE_OPTIONS):
             source = self._source(asset)
             (sample,) = source.sample([(fx, fy)], masked=True)
+            if asset.get("mask"):
+                (ice,) = self._source({"path": asset["mask"]}).sample([(fx, fy)], masked=True)
+                if np.ma.is_masked(ice[0]) or ice[0] != 1:
+                    sample = np.ma.masked_all(1)
         value = None if np.ma.is_masked(sample[0]) or not np.isfinite(float(sample[0])) else float(sample[0])
         return {"value": value, "latitude": latitude, "longitude": longitude}

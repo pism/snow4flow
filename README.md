@@ -125,7 +125,8 @@ states its value at that point. Zero ice thickness is left clear.
 
 ITS_LIVE ice speeds (120 m mosaics, v2.1) for Alaska, Arctic Canada North and Svalbard are listed
 too. They are not in the catalog: the server reads them from ITS_LIVE's bucket on AWS as needed,
-so they need a network connection and are left out when it cannot be reached.
+so they need a network connection and are left out when it cannot be reached. Speeds are shown only
+where ITS_LIVE's own land-ice mask has ice, in `cmg.speed` colours from 10 to 1000 m/yr to begin with.
 
 "Data layer" switches the field off and on, leaving the base map and outlines.
 

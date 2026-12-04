@@ -316,7 +316,7 @@ def test_planning_rasters_are_layers_drawn_north_up(cache, tmp_path):
 
 def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeypatch):
     """
-    ITS_LIVE speed mosaics show up as layers without being in the catalog; one that cannot be opened is left out.
+    ITS_LIVE speeds are layers without being in the catalog, shown on ice only; a missing region is left out.
     """
     import rasterio  # pylint: disable=import-outside-toplevel
     from rasterio.transform import from_origin  # pylint: disable=import-outside-toplevel
@@ -326,16 +326,19 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
     speed = np.full((40, 60), 250, dtype="int16")
     speed[:, :10] = -32767
     profile = {"driver": "GTiff", "width": 60, "height": 40, "count": 1, "dtype": "int16", "nodata": -32767}
-    with rasterio.open(
-        tmp_path / "speed_07.tif",
-        "w",
-        crs="EPSG:3413",
-        transform=from_origin(600_000.0, -900_000.0, 120.0, 120.0),
-        **profile,
-    ) as out:
+    ice = np.ones((40, 60), dtype="uint8")
+    ice[:, 45:] = 0  # the speed has values here, but there is no ice
+    where = {"crs": "EPSG:3413", "transform": from_origin(600_000.0, -900_000.0, 120.0, 120.0)}
+    with rasterio.open(tmp_path / "its_07_v.tif", "w", **where, **profile) as out:
         out.write(speed, 1)
+    with rasterio.open(
+        tmp_path / "its_07_landice.tif", "w", **where, **{**profile, "dtype": "uint8", "nodata": 0}
+    ) as out:
+        out.write(ice, 1)
     remote = {
-        "url": str(tmp_path / "speed_{region}.tif"),
+        "url": str(tmp_path / "its_{region}_{field}.tif"),
+        "field": "v",
+        "mask": "landice",
         "product": "v2.1",
         "regions": {"01": "Alaska", "07": "Svalbard"},
     }
@@ -350,6 +353,9 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
     assert [layer["id"] for layer in layers] == ["its_live:07:v"]  # region 01 has no file
     assert (layers[0]["frequency"], layers[0]["crs"], layers[0]["units"]) == ("static", "EPSG:3413", "m year^-1")
 
+    assert (layers[0]["colormap"], layers[0]["range"]) == ("cmg.speed", [10.0, 1000.0])
+    assert client.get("/api/colorbar", params={"colormap": "cmg.speed"}).status_code == 200
+
     chosen = {"dataset": "its_live", "region": "07", "product": "v2.1", "variable": "v"}
     info = client.get("/api/field", params=chosen).json()
     assert info["vmin"] == info["vmax"] == 250.0 or info["vmin"] <= 250.0 <= info["vmax"]
@@ -358,8 +364,11 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
     image = client.get("/api/render", params={**chosen, **view})
     assert image.status_code == 200
     alpha = np.array(Image.open(io.BytesIO(image.content)).convert("RGBA"))[..., 3]
-    assert alpha[:, :8].max() == 0 and alpha[:, 12:].min() == 255  # nodata is clear
+    assert alpha[:, :8].max() == 0 and alpha[:, 12:43].min() == 255  # nodata is clear
+    assert alpha[:, 47:].max() == 0  # and so is everything off the ice
 
     at = client.get("/api/point", params={**chosen, "x": "605000", "y": "-902000", "crs": "EPSG:3413"}).json()
     assert at["values"] == [250.0]
+    off = client.get("/api/point", params={**chosen, "x": "606600", "y": "-902000", "crs": "EPSG:3413"}).json()
+    assert off["values"] == [None]
     assert client.get("/api/render", params={**chosen, **view, "region": "01"}).status_code == 404

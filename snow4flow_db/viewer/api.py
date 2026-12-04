@@ -218,6 +218,36 @@ def fitted_range(values: np.ndarray, signed: bool = False) -> tuple[float, float
     return float(vmin), float(vmax if vmax > vmin else vmin + 1.0)
 
 
+def named_colormap(name: str) -> Any:
+    """
+    Look up a colour map by name.
+
+    Parameters
+    ----------
+    name : str
+        A matplotlib name, or one of the glaciology maps of ``cmglaciology``
+        (``"cmg.speed"``, ...), which are registered on first use.
+
+    Returns
+    -------
+    matplotlib.colors.Colormap
+        The colour map.
+
+    Raises
+    ------
+    ValueError
+        If there is no colour map of that name.
+    """
+    import matplotlib  # pylint: disable=import-outside-toplevel
+
+    if name.startswith("cmg."):
+        import cmglaciology.cm  # noqa: F401  pylint: disable=import-outside-toplevel,unused-import
+    try:
+        return matplotlib.colormaps[name]
+    except KeyError:
+        raise ValueError(f"unknown colour map {name!r}") from None
+
+
 def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, colormap: str) -> bytes:
     """
     Colour an image of values.
@@ -241,7 +271,7 @@ def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, co
     import matplotlib  # pylint: disable=import-outside-toplevel
     from PIL import Image  # pylint: disable=import-outside-toplevel
 
-    rgba = matplotlib.colormaps[colormap]((values - vmin) / (vmax - vmin), bytes=True)
+    rgba = named_colormap(colormap)((values - vmin) / (vmax - vmin), bytes=True)
     rgba[..., 3] = np.where(visible, 255, 0)
     buffer = io.BytesIO()
     Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
@@ -796,7 +826,7 @@ def create_app(db: str | Path | None = None) -> Starlette:
         import matplotlib  # pylint: disable=import-outside-toplevel
         from PIL import Image  # pylint: disable=import-outside-toplevel
 
-        ramp = matplotlib.colormaps[param(request, "colormap", "viridis")](np.linspace(0, 1, 256), bytes=True)
+        ramp = named_colormap(param(request, "colormap", "viridis"))(np.linspace(0, 1, 256), bytes=True)
         buffer = io.BytesIO()
         Image.fromarray(np.repeat(ramp[None, :, :], 12, axis=0), "RGBA").save(buffer, "PNG")
         return Response(buffer.getvalue(), media_type="image/png", headers={"Cache-Control": "max-age=86400"})

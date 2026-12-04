@@ -86,7 +86,7 @@
       <option>viridis</option><option>RdYlBu_r</option><option>coolwarm</option><option>Blues</option>
       <option>PuBu</option><option>inferno</option><option>magma</option><option>cividis</option>
       <option>terrain</option><option>turbo</option><option>RdBu</option><option>RdBu_r</option>
-      <option>Greys</option>
+      <option>Greys</option><option>cmg.speed</option>
     </select>
   </div>
   <div>
@@ -196,6 +196,9 @@ function onLayerChange() {
     }
   }
   $("colormap").value = layer.colormap;
+  // Some layers come with a colour range (ice speed); the rest are fitted to the view.
+  $("auto").checked = !layer.range;
+  if (layer.range) [$("vmin").value, $("vmax").value] = layer.range;
   // A planning raster covers one region: go to the regional view nearest to it.
   if (isPlanning(layer)) {
     const [lon, lat] = layer.center.map((d) => d * Math.PI / 180);
