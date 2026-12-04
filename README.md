@@ -4,7 +4,8 @@ A catalog of, and access layer to, Snow4Flow data sets. Data files stay where th
 as they were delivered; a SQLite catalog records what each file holds so it can be found,
 checked for gaps and opened lazily.
 
-So far: the CARRA2 files downloaded from the CDS (daily and monthly, single and pressure levels).
+So far: the CARRA2 files downloaded from the CDS (daily and monthly, single and pressure levels)
+and the Snow4Flow planning rasters (surface, ice thickness, bed and observations).
 
 ## Install
 
@@ -54,6 +55,31 @@ Monthly files need a storage root of their own the first time:
 s4f-db root carra2-monthly /path/to/monthly
 s4f-db carra2 update --frequency monthly --root carra2-monthly
 ```
+
+## Planning products (surface, ice thickness, bed)
+
+The rasters written by pism-terra's `pism-s4f-planning`: one cloud-optimised GeoTIFF per variable
+on a 100 m grid in the region's projection (EPSG:5936 for Alaska, EPSG:3413 for Arctic Canada and
+Svalbard). Thickness and bed depend on the ice-thickness product a run was configured with, so
+keep one output folder per product and catalogue their parent:
+
+```bash
+s4f-db ingest s4f_planning ~/storstrommen/terra/s4f/ingest     # holds maffezzoli/ and frank/
+s4f-db list --dataset s4f_planning --product frank
+```
+
+Each file is recorded with its region, projection, grid and product; the product is the name of
+the folder that holds the region folder, or `--product`. Like every `ingest`, it can be re-run
+while runs are still writing: new files are added, files still being written are reported and
+picked up next time.
+
+```python
+ds = db.query(dataset="s4f_planning", region="S4F_target_01", product="maffezzoli").to_xarray()
+ds["bed"]        # lazy, x/y in EPSG:5936, y ascending; ds.rio.crs is set
+```
+
+Thickness and bed need `product=`; the surface is the same in every run and does not. It is the
+Copernicus GLO-90 DEM resampled to the grid, in EGM2008 heights, with water and gaps set to 0.
 
 ## One common location
 

@@ -56,7 +56,7 @@ class QueryResult:
             One row per file.
         """
         columns = ["dataset", "frequency", "level_type", "variables", "levels", "year", "time_start", "time_end"]
-        columns += ["complete", "size", "region_key", "request_name", "path"]
+        columns += ["complete", "size", "region_key", "product", "crs", "request_name", "path"]
         return pd.DataFrame([{c: a.get(c) for c in columns} for a in self.assets], columns=columns)
 
     def to_xarray(self) -> xr.Dataset:
@@ -123,6 +123,7 @@ class Database:
         time: tuple[str | None, str | None] | str | None = None,
         region: str | None = None,
         grid_shape: str | None = None,
+        product: str | None = None,
     ) -> QueryResult:
         """
         Find files.
@@ -144,6 +145,9 @@ class Database:
             files that are not tied to a region are returned. ``"*"`` for all.
         grid_shape : str, optional
             ``"<ny>x<nx>"``.
+        product : str, optional
+            Source product a file was derived with, e.g. ``"maffezzoli"`` or ``"frank"``
+            for the thickness and bed of a planning run.
 
         Returns
         -------
@@ -160,6 +164,7 @@ class Database:
             time=time,
             region=region,
             grid_shape=grid_shape,
+            product=product,
         )
         names = [variable] if isinstance(variable, str) else variable
         return QueryResult(assets, names)

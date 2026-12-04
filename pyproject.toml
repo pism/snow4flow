@@ -15,6 +15,8 @@ dependencies = [
     "pandas",
     "pism-terra",
     "pyproj",
+    "rasterio",
+    "rioxarray",
     "xarray",
     "dask",
     "geopandas",
