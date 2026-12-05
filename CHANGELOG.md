@@ -15,6 +15,7 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ITS_LIVE is one layer covering Alaska, Arctic Canada North and Svalbard, read region by region as the view reaches them, instead of one entry per region. Besides the speed it offers the speed error, the x and y components and their errors.
 
 ### Added
+- Viewer: the 3D view draws the surface elevation, glacier surface and basal topography as a shaded relief, lit from the north-west as on a shaded relief map. The server shades each pixel of their images (`hillshade=<vertical exaggeration>` in `/api/render`), so the relief is much finer than the terrain mesh. The ground (surface and bed) is drawn opaque, distant terrain stays sharp, the lights favour ambient light, and the vertical exaggeration starts at 5 instead of 10.
 - The GPL-3.0 licence text (`LICENSE`), and badges in the README for the licence, black, mypy and pylint.
 - Viewer: a 3D view. "View", above the Layers list, has a "3D view" switch, a vertical exaggeration slider, "Top view" and "Reset view". It shows the area on the map as terrain that can be turned, moved and zoomed: the basal topography is drawn first, the surface elevation on top of it, and every other layer shown is laid over the surface, each in the colours, range and opacity set in the Layers list. The server sends the heights from the new `/api/heights`; three.js is fetched when the view is first switched on.
 - Viewer: a "Basal topography" layer below "Surface elevation", with a choice of ice-thickness product (Maffezzoli first, then whatever else is catalogued, such as Frank), in `cmg.akbathtopo` colours from -2000 to 3500 m. Like the surface elevation it follows the "Region" selection, and the bed is no longer listed under "Planning rasters".
@@ -22,6 +23,7 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Viewer: "Flow lines" and "Animate flow" under "Ice velocity (ITS_LIVE)". Flow lines follow the velocity both ways from seeds spread over the moving ice; the animation carries particles along it, with trails fading toward their tails, seeded at random on moving ice and seeded anew when they grow old or leave it, as pism-terra's 3-D renderer does. The server sends the velocity of the view, turned to the map's axes, from the new `/api/flow`.
 
 ### Fixed
+- The viewer's server no longer logs GDAL's "INIT_DEST was set to NO_DATA, but a NoData value was not defined" warning a dozen times per image; GDAL says this will become an error in a future release.
 - The viewer shows why a layer could not be read (a missing file, for example) instead of "JSON.parse: unexpected character": the server now answers every failure as JSON with the message.
 - The viewer lists every catalogued CARRA2 variable. Snow depth, snow water equivalent and snow on ice were left out, because their files are on a grid slightly larger than that of the other fields (2880 x 2880 instead of 2869 x 2869) and only the most common grid was kept.
 
