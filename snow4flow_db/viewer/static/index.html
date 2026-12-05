@@ -144,7 +144,7 @@ const REGIONS = {
   arctic: { crs: "CARRA2", meridian: -30, box: null },
 };
 const COLORMAPS = ["viridis", "RdYlBu_r", "coolwarm", "Blues", "PuBu", "inferno", "magma", "cividis",
-  "terrain", "turbo", "RdBu", "RdBu_r", "Greys", "cmg.speed", "cmg.aktopo", "cmg.akbathtopo"];
+  "terrain", "turbo", "RdBu", "RdBu_r", "Greys", "cmg.speed", "cmg.aktopo", "cmg.akbathtopo", "white"];
 const viewCrs = () => map.getView().getProjection().getCode();
 let gridExtent, outlineLayers = [], panels = [];
 const meridians = {};   // central meridian of each projection, degrees
@@ -235,7 +235,7 @@ function makePanel({ key, title, layers, group, name, on, extra, wire }) {
   panel.selection = () => {
     const layer = panel.layer;
     if (layer.dataset === "its_live") return { dataset: layer.dataset, variable: layer.variable };
-    if (layer.dataset === "surface" || layer.dataset === "bed") {
+    if (["surface", "bed", "surface_clipped"].includes(layer.dataset)) {
       // The raster of the region shown; all of them on the whole-domain map.
       // The region is always sent, empty for all: the map layer keeps a parameter that is left out.
       const rgi = REGIONS[$("region").value].rgi;
@@ -347,7 +347,7 @@ function makePanel({ key, title, layers, group, name, on, extra, wire }) {
     const what = info.time ? info.time.replace("T", " ").slice(0, 16) + " UTC"
       : layer.dataset === "s4f_planning" ? `${layer.region}, ${layer.product}`
       : layer.dataset === "its_live" ? `${Object.values(layer.regions).join(", ")} (${layer.product})`
-      : layer.dataset === "surface" ? (params.region || Object.keys(layer.regions).join(", "))
+      : ["surface", "surface_clipped"].includes(layer.dataset) ? (params.region || Object.keys(layer.regions).join(", "))
       : layer.dataset === "bed" ? `${params.region || Object.keys(layer.regions).join(", ")}, ${params.product}`
       : "static field";
     status(`${layer.long_name}${params.level ? " at " + params.level + " hPa" : ""}: ${what}`);
@@ -917,7 +917,7 @@ async function start() {
   const entries = [
     { key: "carra2", title: "CARRA2", layers: of("carra2"), name: described,
       group: (l) => `${l.frequency}, ${l.level_type === "pressure" ? "pressure levels" : "single level"}` },
-    { key: "surface", title: "Surface elevation", layers: of("surface"), name: described, group: () => "" },
+    { key: "surface", title: "Surface elevation", layers: of("surface"), name: described, group: () => "", on: true },
     { key: "bed", title: "Basal topography", layers: of("bed"), name: described, group: () => "",
       extra: `<label>Ice thickness<select class="product"></select></label>`,
       wire: (panel, el) => {
@@ -926,6 +926,8 @@ async function start() {
           .map((product) => `<option value="${product}">${title(product)}</option>`).join("");
         el("product").onchange = () => { panel.refresh(); if (state.clicked) loadPoint(); };
       } },
+    { key: "glaciers", title: "Glacier surface", layers: of("surface_clipped"), name: described, group: () => "",
+      on: true },
     { key: "planning", title: "Planning rasters", layers: of("s4f_planning"), name: described,
       group: (l) => `${l.region}, ${l.product}` },
     { key: "its_live", title: "Ice velocity (ITS_LIVE)", layers: of("its_live"), name: described,
@@ -946,7 +948,8 @@ async function start() {
         panel.onSwitch = update;
       } },
   ].filter((entry) => entry.layers.length);
-  // Ice velocity is what the map opens with; without it (no network), the first layer there is.
+  // The map opens with the surface elevation, the glaciers and the ice velocity; with none of
+  // them (no planning rasters, no network), the first layer there is.
   if (!entries.some((entry) => entry.on)) entries[0].on = true;
   panels = entries.map(makePanel);
 

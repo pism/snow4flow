@@ -756,3 +756,65 @@ def test_heights_are_a_grid_of_numbers(tmp_path):
     assert np.isfinite(values[:, :8]).all() and np.isnan(values[:, 8:]).all()
     assert values[0, 0] > values[5, 0] and 100.0 <= values.min(where=np.isfinite(values), initial=np.inf)  # north first
     assert client.get("/api/heights", params={"dataset": "surface", "variable": "surface"}).status_code == 400
+
+
+def test_glacier_surface_is_one_layer_in_one_colour(tmp_path):
+    """
+    Check that the surface inside the glacier outlines is a layer of its own, drawn white.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "surface_clipped", 100.0)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
+    assert list(layers) == ["surface_clipped"]
+    assert (layers["surface_clipped"]["dataset"], layers["surface_clipped"]["colormap"]) == ("surface_clipped", "white")
+
+    # The raster's own box (8 x 6 cells of 100 m) plus as much again to its east.
+    query = {"dataset": "surface_clipped", "variable": "surface_clipped", "crs": "EPSG:5936"}
+    view = {"bbox": "1000,2000,2600,2600", "width": 16, "height": 6, "colormap": "white"}
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **view}).content)))
+    assert (image[:, :8] == 255).all() and (image[:, 8:, 3] == 0).all()
+    strip = np.asarray(Image.open(io.BytesIO(client.get("/api/colorbar", params={"colormap": "white"}).content)))
+    assert (strip == 255).all()
+
+
+def test_a_small_glacier_survives_a_wide_view(tmp_path):
+    """
+    Check that one cell with a value among empty ones is still drawn in a view of a wide area.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    import rasterio  # pylint: disable=import-outside-toplevel
+
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    path = write_product(runs / "maffezzoli", "surface_clipped", 100.0)
+    with rasterio.open(path, "r+") as file:
+        values = np.full(file.shape, np.nan, "float32")
+        values[2, 3] = 1200.0
+        file.nodata = np.nan
+        file.write(values, 1)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    query = {"dataset": "surface_clipped", "variable": "surface_clipped", "crs": "EPSG:5936", "colormap": "white"}
+    # The raster is 800 m across; a pixel of this view is about as wide.
+    wide = {"bbox": "-20000,-10000,30000,15000", "width": 64, "height": 32}
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **wide}).content)))
+    assert 1 <= (image[..., 3] > 0).sum() <= 4
+    close = {"bbox": "1000,2000,1800,2600", "width": 8, "height": 6}
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **close}).content)))
+    assert (image[..., 3] > 0).sum() == 1

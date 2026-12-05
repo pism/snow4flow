@@ -34,6 +34,13 @@ SURFACE = "surface"
 #: layer per ice-thickness product.
 BED = "bed"
 
+#: Name of the glacier surface layer: the planning rasters' ``surface_clipped`` (the surface
+#: inside the glacier outlines) of every region, as one layer drawn in one colour.
+GLACIERS = "surface_clipped"
+
+#: The layers that are one raster per region, shown as one layer: bottom to top.
+MOSAICS = (SURFACE, BED, GLACIERS)
+
 #: Ice-thickness product the basal topography starts with, where it has been catalogued.
 BED_PRODUCT = "maffezzoli"
 
@@ -91,7 +98,7 @@ RETRY_AFTER = 300.0
 #: Colour map per variable; anything else gets viridis.
 COLORMAPS = {
     "surface": "cmg.aktopo",
-    "surface_clipped": "cmg.aktopo",
+    "surface_clipped": "white",  # one colour: the glaciers stand out against the terrain
     "bed": "cmg.akbathtopo",
     "thickness": "viridis",
     "dh": "RdBu",
@@ -126,7 +133,13 @@ ITS_LIVE_VARIABLES = {
 }
 
 #: Colour range a variable starts with, in its units; anything else is fitted to the view.
-RANGES = {"v": (10.0, 1000.0), "its_live_v": (10.0, 1000.0), "surface": (0.0, 3500.0), "bed": (-2000.0, 3500.0)}
+RANGES = {
+    "v": (10.0, 1000.0),
+    "its_live_v": (10.0, 1000.0),
+    "surface": (0.0, 3500.0),
+    "bed": (-2000.0, 3500.0),
+    "surface_clipped": (0.0, 3500.0),
+}
 
 #: Variables coloured around zero.
 SIGNED = ("dh", "its_live_vx", "its_live_vy", "vx", "vy")
@@ -136,6 +149,14 @@ CATEGORICAL = ("land_ice_area_fraction_retreat", "ftt_mask")
 
 #: Variables that are 0 wherever there is nothing to show (no ice): zeros are left clear.
 ZERO_IS_EMPTY = ("thickness",)
+
+#: Variables that hold values in scattered patches (glaciers) among cells without a value. The
+#: overviews of the planning files lose such patches, since a cell without a value empties the
+#: coarser cell it falls in, so these are not read through the overviews.
+PATCHY = ("surface_clipped",)
+
+#: How much coarser than the file the grid kept for wide views of a :data:`PATCHY` variable is.
+COARSE = 8
 
 #: Files kept open, counting each overview level of a file.
 OPEN_SIZE = 48
@@ -166,6 +187,7 @@ class Rasters:
         """
         self.db = db
         self._open: OrderedDict[tuple[str, int | None], Any] = OrderedDict()
+        self._coarse: dict[str, tuple[Any, Any]] = {}  # path -> (memory file, its open dataset)
         self._remote: dict[str, dict[str, Any]] = {}
         self._failed: dict[str, float] = {}
         self._lock = threading.Lock()  # a GDAL dataset must not be read from two threads at once
@@ -272,7 +294,7 @@ class Rasters:
             ``product``, the file's ``crs``, its ``center`` (longitude, latitude) and the
             colour ``range`` it starts with, if it has one. The surface elevation
             and the basal topography are not among them: each is one layer of
-            its own (:data:`SURFACE`, :data:`BED`) over every region that has it,
+            its own (:data:`MOSAICS`; so is the surface inside the glacier outlines) over every region that has it,
             listed under ``regions``; the basal topography also lists the
             ice-thickness ``products`` it can be shown for. The ITS_LIVE fields
             follow, one layer each.
@@ -284,7 +306,7 @@ class Rasters:
         layers = []
         for asset in self._assets():
             (name,) = asset["variables"]
-            if name in (SURFACE, BED):
+            if name in MOSAICS:
                 continue  # shown as one layer over all regions, below
             info = described.get(name, {})
             xmin, ymin, xmax, ymax = asset["bbox"]
@@ -313,7 +335,7 @@ class Rasters:
             )
         layers = sorted(layers, key=lambda layer: (layer["region"], layer["product"] or "", layer["variable"]))
         products = self.bed_products()
-        for name in (SURFACE, BED):
+        for name in MOSAICS:
             parts = self.mosaic(name)
             if not parts:
                 continue
@@ -384,7 +406,7 @@ class Rasters:
         variable : str
             Variable name.
         dataset : str
-            ``s4f_planning``, :data:`ITS_LIVE`, :data:`SURFACE` or :data:`BED`.
+            ``s4f_planning``, :data:`ITS_LIVE` or one of :data:`MOSAICS`.
 
         Returns
         -------
@@ -404,7 +426,7 @@ class Rasters:
             ]
             # Several regions are one layer: each is read where the view reaches it.
             found = [{**parts[0], "parts": parts}] if parts else []
-        elif dataset in (SURFACE, BED):
+        elif dataset in MOSAICS:
             if dataset == BED:
                 product = product or next(iter(self.bed_products()), None)
             parts = self.mosaic(dataset, region, product if dataset == BED else None)
@@ -479,6 +501,67 @@ class Rasters:
         pixel = (right - left) / width  # of the image, in the file's units
         suitable = [i for i, factor in enumerate(factors) if factor * abs(full.res[0]) <= pixel]
         return self._source(asset, suitable[-1]) if suitable else full
+
+    def _patches(self, asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str, width: int) -> Any:
+        """
+        Return a :data:`PATCHY` file opened so that its patches survive. Call with the lock held.
+
+        A close view reads the file itself. A wide one reads a grid :data:`COARSE`
+        times coarser, each cell the mean of the values it covers, however few.
+        That grid is worked out from the whole file the first time it is needed,
+        which takes some seconds for a large region, and kept in memory.
+
+        Parameters
+        ----------
+        asset : dict
+            An asset record.
+        bbox : tuple of float
+            ``xmin, ymin, xmax, ymax`` of the image in ``crs``.
+        crs : str
+            Projection of the image.
+        width : int
+            Image width, pixels.
+
+        Returns
+        -------
+        rasterio.DatasetReader
+            The file, or the coarse grid made from it.
+        """
+        from affine import Affine  # pylint: disable=import-outside-toplevel
+        from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+        from rasterio.enums import Resampling  # pylint: disable=import-outside-toplevel
+        from rasterio.io import MemoryFile  # pylint: disable=import-outside-toplevel
+        from rasterio.vrt import WarpedVRT  # pylint: disable=import-outside-toplevel
+
+        full = self._source(asset)
+        try:
+            left, _, right, _ = Transformer.from_crs(crs, full.crs, always_xy=True).transform_bounds(*bbox)
+        except Exception:  # pylint: disable=broad-exception-caught  # a view that reaches beyond the projection
+            left, right = full.bounds.left, full.bounds.right
+        if (right - left) / width <= COARSE / 2 * abs(full.res[0]):
+            return full
+        if asset["path"] not in self._coarse:
+            logger.info("reducing %s for wide views", asset["path"])
+            rows, columns = -(-full.height // COARSE), -(-full.width // COARSE)
+            transform = full.transform * Affine.scale(COARSE)
+            with WarpedVRT(
+                full, crs=full.crs, transform=transform, width=columns, height=rows, resampling=Resampling.average
+            ) as reduced:
+                values = reduced.read(1, out_dtype="float32", masked=True).filled(np.nan)
+            memory = MemoryFile()
+            with memory.open(
+                driver="GTiff",
+                width=columns,
+                height=rows,
+                count=1,
+                dtype="float32",
+                crs=full.crs,
+                transform=transform,
+                nodata=np.nan,
+            ) as target:
+                target.write(values, 1)
+            self._coarse[asset["path"]] = (memory, memory.open())
+        return self._coarse[asset["path"]][1]
 
     @staticmethod
     def _reaches(asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str) -> bool:
@@ -561,14 +644,15 @@ class Rasters:
             tuple of numpy.ndarray
                 The values, and where the file has a value.
             """
-            source = self._overview(what, bbox, crs, width)
+            patchy = what.get("variables", [None])[0] in PATCHY
+            source = (self._patches if patchy else self._overview)(what, bbox, crs, width)
             with WarpedVRT(
                 source,
                 crs=crs,
                 transform=from_bounds(*bbox, width, height),
                 width=width,
                 height=height,
-                resampling=resampling,
+                resampling=Resampling.average if patchy else resampling,  # the mean keeps a cell with any value
                 add_alpha=True,
             ) as vrt:
                 # The alpha band says where the raster has a value.

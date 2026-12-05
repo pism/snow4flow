@@ -126,7 +126,8 @@ states its value at that point. Zero ice thickness is left clear.
 The surface elevation of the planning runs is a layer of its own, in `cmg.aktopo` colours from 0 to 3500 m: it shows
 the region picked under "Region", or every region on the whole-domain map. So is the basal
 topography, in `cmg.akbathtopo` colours from -2000 to 3500 m, with a choice of the ice-thickness product it was made
-with (Maffezzoli or Frank, as far as they are catalogued).
+with (Maffezzoli or Frank, as far as they are catalogued). "Glacier surface" is the surface inside the
+glacier outlines, drawn white over the surface elevation so that the glaciers stand out.
 
 "3D view", under "View", shows the area on the map as terrain: the basal topography, the surface
 elevation on top of it, and the other layers shown laid over the surface. Drag to turn it,
@@ -140,8 +141,8 @@ reads the mosaics from ITS_LIVE's bucket on AWS as the view reaches them, so it 
 connection and is left out when the bucket cannot be reached. Values are shown only where ITS_LIVE's
 own land-ice mask has ice; the speed starts in `cmg.speed` colours from 10 to 1000 m/yr.
 
-The side panel lists the layers: CARRA2, surface elevation, basal topography, planning rasters and ice
-velocity. Each has a switch and,
+The side panel lists the layers: CARRA2, surface elevation, basal topography, glacier surface, planning
+rasters and ice velocity. Each has a switch and,
 when on, its own variable, colours, colour range and opacity. They are drawn on top of each other,
 and a click reads all that are shown.
 

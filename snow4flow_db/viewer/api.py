@@ -255,6 +255,10 @@ def named_colormap(name: str) -> Any:
     """
     import matplotlib  # pylint: disable=import-outside-toplevel
 
+    if name == "white":  # one colour whatever the value: for layers that only mark where something is
+        from matplotlib.colors import ListedColormap  # pylint: disable=import-outside-toplevel
+
+        return ListedColormap(["white"], name="white")
     if name.startswith("cmg."):
         import cmglaciology.cm  # noqa: F401  pylint: disable=import-outside-toplevel,unused-import
     try:
@@ -909,7 +913,7 @@ def create_app(db: str | Path | None = None) -> Starlette:
             The asset record; None if the request is about a CARRA2 field.
         """
         dataset = param(request, "dataset")
-        if dataset not in (s4f_planning.NAME, rasters.ITS_LIVE, rasters.SURFACE, rasters.BED):
+        if dataset not in (s4f_planning.NAME, rasters.ITS_LIVE, *rasters.MOSAICS):
             return None
         return viewer.rasters.asset(
             param(request, "region"), param(request, "product"), param(request, "variable"), dataset=dataset
