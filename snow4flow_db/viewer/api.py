@@ -17,11 +17,16 @@ The endpoints:
 ``/api/field``
     The time step actually shown for a date, and its value range.
 ``/api/render``
-    PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters).
+    PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters). With
+    ``hillshade=<vertical exaggeration>``, heights (surface, bed, glacier surface) are drawn as a shaded relief.
 ``/api/point``
     Time series at a point.
 ``/api/outlines``
     Glacier complex or glacier outlines in a bounding box, as GeoJSON in the map projection.
+``/api/flow``
+    ITS_LIVE velocity vectors over a bounding box, along the map's axes, for flow lines.
+``/api/heights``
+    A static raster over a bounding box as numbers: the terrain of the 3-D view.
 ``/api/colorbar``
     PNG strip of a colour map, for the legend.
 """
@@ -69,6 +74,19 @@ TOLERANCE = {"daily": pd.Timedelta(hours=36), "monthly": pd.Timedelta(days=20)}
 
 #: Largest image side served, pixels.
 MAX_PIXELS = 4096
+
+#: Where the light of a shaded relief comes from: the north-west, 45 degrees up, as on most maps.
+SUN_AZIMUTH = 315.0
+SUN_ALTITUDE = 45.0
+
+#: Brightness kept by a slope in full shadow, as a fraction of its colour.
+SHADE_FLOOR = 0.4
+
+#: Static rasters of heights, which ``hillshade`` in ``/api/render`` shades.
+ELEVATIONS = ("surface", "bed", "surface_clipped")
+
+#: Largest side of a velocity field sent for the flow lines, pixels.
+MAX_FLOW_PIXELS = 512
 
 #: Projections a map may be drawn in besides CARRA2's own: the ones the regional simulations
 #: use. Fields stay on the CARRA2 grid and are warped into these when drawn.
@@ -248,6 +266,10 @@ def named_colormap(name: str) -> Any:
     """
     import matplotlib  # pylint: disable=import-outside-toplevel
 
+    if name == "white":  # one colour whatever the value: for layers that only mark where something is
+        from matplotlib.colors import ListedColormap  # pylint: disable=import-outside-toplevel
+
+        return ListedColormap(["white"], name="white")
     if name.startswith("cmg."):
         import cmglaciology.cm  # noqa: F401  pylint: disable=import-outside-toplevel,unused-import
     try:
@@ -256,7 +278,81 @@ def named_colormap(name: str) -> Any:
         raise ValueError(f"unknown colour map {name!r}") from None
 
 
-def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, colormap: str) -> bytes:
+def _slope(values: np.ndarray, axis: int) -> np.ndarray:
+    """
+    Differentiate along an axis, one-sided where a neighbour is missing.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        Values; NaN where there are none.
+    axis : int
+        Axis to differentiate along.
+
+    Returns
+    -------
+    numpy.ndarray
+        Change per pixel; NaN where both neighbours are missing.
+    """
+    padded = np.moveaxis(
+        np.pad(values, [(1, 1) if a == axis else (0, 0) for a in range(values.ndim)], constant_values=np.nan), axis, 0
+    )
+    centre = padded[1:-1]
+    forward, backward = padded[2:] - centre, centre - padded[:-2]
+    both = (forward + backward) / 2
+    slope = np.where(np.isfinite(both), both, np.where(np.isfinite(forward), forward, backward))
+    return np.moveaxis(slope, 0, axis)
+
+
+def hillshade(
+    heights: np.ndarray,
+    spacing: tuple[float, float],
+    z_factor: float = 1.0,
+    azimuth: float = SUN_AZIMUTH,
+    altitude: float = SUN_ALTITUDE,
+) -> np.ndarray:
+    """
+    Shade a grid of heights as lit by a distant sun, as a shaded relief map does.
+
+    Parameters
+    ----------
+    heights : numpy.ndarray
+        ``(height, width)`` heights, top (northern) row first; NaN where there are none.
+    spacing : tuple of float
+        Pixel size ``(dx, dy)`` in the units of the heights.
+    z_factor : float, optional
+        Vertical exaggeration of the heights.
+    azimuth : float, optional
+        Direction the light comes from, degrees clockwise from north.
+    altitude : float, optional
+        Height of the sun above the horizon, degrees.
+
+    Returns
+    -------
+    numpy.ndarray
+        Brightness factors, 1 on flat ground: below 1 on slopes turned away from the sun,
+        above it on slopes facing it; 1 where the slope is unknown.
+    """
+    dx, dy = spacing
+    rows, columns = (_slope(heights.astype(float) * z_factor, axis) for axis in (0, 1))
+    east, north = columns / dx, -rows / dy  # rows run southward
+    az, alt = np.radians(azimuth), np.radians(altitude)
+    lit = (np.sin(alt) - east * np.sin(az) * np.cos(alt) - north * np.cos(az) * np.cos(alt)) / np.sqrt(
+        1.0 + east**2 + north**2
+    )
+    # Relative to flat ground, with a floor so that slopes in shadow keep some of their colour.
+    shade = SHADE_FLOOR + (1.0 - SHADE_FLOOR) * np.clip(lit, 0.0, None) / np.sin(alt)
+    return np.where(np.isfinite(shade), shade, 1.0)
+
+
+def to_png(
+    values: np.ndarray,
+    visible: np.ndarray,
+    vmin: float,
+    vmax: float,
+    colormap: str,
+    shade: np.ndarray | None = None,
+) -> bytes:
     """
     Colour an image of values.
 
@@ -270,6 +366,8 @@ def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, co
         Values at the ends of the colour map.
     colormap : str
         Matplotlib colour map name.
+    shade : numpy.ndarray, optional
+        Same shape: brightness factors the colours are multiplied by (see :func:`hillshade`).
 
     Returns
     -------
@@ -279,6 +377,8 @@ def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, co
     from PIL import Image  # pylint: disable=import-outside-toplevel
 
     rgba = named_colormap(colormap)((values - vmin) / (vmax - vmin), bytes=True)
+    if shade is not None:
+        rgba[..., :3] = np.clip(rgba[..., :3] * shade[..., None], 0, 255).astype(np.uint8)
     rgba[..., 3] = np.where(visible, 255, 0)
     buffer = io.BytesIO()
     Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
@@ -326,13 +426,16 @@ class Viewer:
         Returns
         -------
         list of dict
-            Asset records on the grid most files share.
+            Asset records. With a ``variable`` filter, only those on the grid
+            most of that variable's files share.
         """
         # A connection per call: sqlite connections must not cross threads.
         with Catalog(self.db, readonly=True) as catalog:
             assets = catalog.select_assets(dataset=carra2.NAME, **filters)
-        if not assets:
-            return []
+        if not assets or "variable" not in filters:
+            # Without a variable this is the list of everything on offer. The snow and
+            # runoff fields come on a slightly larger grid than the rest and belong in it.
+            return assets
         shapes = [a["grid_shape"] for a in assets]
         common = max(set(shapes), key=shapes.count)
         return [a for a in assets if a["grid_shape"] == common]
@@ -388,7 +491,8 @@ class Viewer:
             out.append(layer)
         extent = None
         if assets:
-            x, y = self._axes(assets[0])
+            full = f"{carra2.GRID_SIZE}x{carra2.GRID_SIZE}"
+            x, y = self._axes(next((a for a in assets if a["grid_shape"] == full), assets[0]))
             half = carra2.GRID_SPACING / 2
             extent = [float(x[0] - half), float(y[0] - half), float(x[-1] + half), float(y[-1] + half)]
         return {
@@ -801,7 +905,8 @@ def create_app(db: str | Path | None = None) -> Starlette:
         Returns
         -------
         callable
-            The handler, answering 404 for data that is not there and 400 for a bad request.
+            The handler, answering 404 for data that is not there, 400 for a bad request
+            and 500 with the message for any other failure.
         """
 
         def wrapped(request: Request) -> Response:
@@ -824,6 +929,10 @@ def create_app(db: str | Path | None = None) -> Starlette:
                 return JSONResponse({"error": str(error)}, status_code=404)
             except (AttributeError, KeyError, TypeError, ValueError) as error:
                 return JSONResponse({"error": f"bad request: {error}"}, status_code=400)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                # A file that cannot be read, say: the page shows the message instead of failing to parse the answer.
+                logger.exception("%s failed", request.url.path)
+                return JSONResponse({"error": f"{type(error).__name__}: {error}"}, status_code=500)
 
         return wrapped
 
@@ -893,7 +1002,7 @@ def create_app(db: str | Path | None = None) -> Starlette:
             The asset record; None if the request is about a CARRA2 field.
         """
         dataset = param(request, "dataset")
-        if dataset not in (s4f_planning.NAME, rasters.ITS_LIVE):
+        if dataset not in (s4f_planning.NAME, rasters.ITS_LIVE, *rasters.MOSAICS):
             return None
         return viewer.rasters.asset(
             param(request, "region"), param(request, "product"), param(request, "variable"), dataset=dataset
@@ -963,7 +1072,15 @@ def create_app(db: str | Path | None = None) -> Starlette:
             bbox = box(request) or tuple(asset["bbox"])
             crs = view_crs(request) if box(request) else asset["crs"]
             vmin, vmax = planning_range(asset, bbox, crs)
-            units = next((l["units"] for l in viewer.rasters.layers() if l["variable"] == asset["variables"][0]), None)
+            units = next(
+                (
+                    layer["units"]
+                    for layer in viewer.rasters.layers()
+                    if (layer["dataset"], layer["variable"])
+                    == (asset.get("dataset", s4f_planning.NAME), asset["variables"][0])
+                ),
+                None,
+            )
             return JSONResponse({"time": None, "vmin": vmin, "vmax": vmax, "units": units})
         covered = native_box(box(request), param(request, "crs"))
         entry = viewer.field(*selection(request), covered)
@@ -995,7 +1112,12 @@ def create_app(db: str | Path | None = None) -> Starlette:
             values = viewer.rasters.image(asset, bbox, view_crs(request), width, height)
             vmin, vmax = colour_range(request, lambda: fitted_range(values, signed=name in rasters.SIGNED))
             colormap = param(request, "colormap") or rasters.COLORMAPS.get(name, "viridis")
-            png = to_png(values, np.isfinite(values), vmin, vmax, colormap)
+            z_factor = param(request, "hillshade")
+            shade = None
+            if z_factor and name in ELEVATIONS:
+                spacing = ((bbox[2] - bbox[0]) / width, (bbox[3] - bbox[1]) / height)
+                shade = hillshade(values, spacing, float(z_factor))
+            png = to_png(values, np.isfinite(values), vmin, vmax, colormap, shade)
             return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
         crs = param(request, "crs")
         covered = native_box(bbox, crs)
@@ -1065,6 +1187,81 @@ def create_app(db: str | Path | None = None) -> Starlette:
         except FileNotFoundError as error:
             return JSONResponse({"error": str(error)}, status_code=404)
 
+    def flow(request: Request) -> Response:
+        """
+        Serve ``/api/flow``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            The ITS_LIVE velocity over a bounding box as JSON: ``width``, ``height``,
+            ``bbox``, the components ``u`` and ``v`` along the map's axes (base64 of
+            little-endian float32, row by row from the top, NaN off the ice) and
+            ``fast``, the speed that only the fastest 2 % of the ice exceeds, m/yr.
+        """
+        import base64  # pylint: disable=import-outside-toplevel
+
+        bbox = box(request)
+        if bbox is None:
+            raise ValueError("bbox is required")
+        width = min(int(required(request, "width", "256")), MAX_FLOW_PIXELS)
+        height = min(int(required(request, "height", "256")), MAX_FLOW_PIXELS)
+        u, v = viewer.rasters.flow(bbox, view_crs(request), width, height)
+        speed = np.hypot(u, v)
+        moving = speed[np.isfinite(speed)]
+        return JSONResponse(
+            {
+                "width": width,
+                "height": height,
+                "bbox": list(bbox),
+                "fast": float(np.percentile(moving, 98)) if moving.size else 0.0,
+                "u": base64.b64encode(u.astype("<f4").tobytes()).decode("ascii"),
+                "v": base64.b64encode(v.astype("<f4").tobytes()).decode("ascii"),
+            },
+            headers={"Cache-Control": "max-age=3600"},
+        )
+
+    def heights(request: Request) -> Response:
+        """
+        Serve ``/api/heights``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            A static raster over a bounding box as numbers, for the 3-D view:
+            ``width``, ``height``, ``bbox`` and ``values`` (base64 of
+            little-endian float32, row by row from the top, NaN where there is
+            no value), as JSON.
+        """
+        import base64  # pylint: disable=import-outside-toplevel
+
+        asset = planning(request)
+        bbox = box(request)
+        if asset is None or bbox is None:
+            raise ValueError("dataset and bbox are required")
+        width = min(int(required(request, "width", "256")), MAX_FLOW_PIXELS)
+        height = min(int(required(request, "height", "256")), MAX_FLOW_PIXELS)
+        values = viewer.rasters.image(asset, bbox, view_crs(request), width, height)
+        return JSONResponse(
+            {
+                "width": width,
+                "height": height,
+                "bbox": list(bbox),
+                "values": base64.b64encode(values.astype("<f4").tobytes()).decode("ascii"),
+            },
+            headers={"Cache-Control": "max-age=3600"},
+        )
+
     def colorbar(request: Request) -> Response:
         """
         Serve ``/api/colorbar``.
@@ -1110,6 +1307,8 @@ def create_app(db: str | Path | None = None) -> Starlette:
             Route("/api/render", guarded(render)),
             Route("/api/point", guarded(point)),
             Route("/api/outlines", guarded(outlines)),
+            Route("/api/flow", guarded(flow)),
+            Route("/api/heights", guarded(heights)),
             Route("/api/colorbar", guarded(colorbar)),
             Mount("/static", StaticFiles(directory=STATIC)),
         ]

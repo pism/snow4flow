@@ -1,5 +1,6 @@
 """The viewer's web service, on the small synthetic grid."""
 
+import base64
 import io
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from snow4flow_db.outlines import import_outlines, outlines_dir
 from snow4flow_db.viewer import api, create_app
 from snow4flow_db.viewer.api import _chunk_around, _tiles
 
-from .conftest import NX, NY
+from .conftest import NX, NY, days, write_cds_file
 from .test_s4f_planning import REGION, write_product
 
 
@@ -407,8 +408,8 @@ def test_planning_rasters_are_layers_drawn_north_up(cache, tmp_path):
     """
     db = tmp_path / "snow4flow.db"
     runs = tmp_path / "ingest"
-    write_product(runs / "maffezzoli", "bed", 10.0)  # stored south-up: 10 in the south, 15 in the north
-    write_product(runs / "frank", "bed", 110.0, south_up=False)
+    write_product(runs / "maffezzoli", "thickness", 10.0)  # stored south-up: 10 in the south, 15 in the north
+    write_product(runs / "frank", "thickness", 110.0, south_up=False)
     write_product(runs / "frank", "dh", -3.0)
     with Catalog(db) as catalog:
         carra2.ingest(catalog, cache)
@@ -417,17 +418,22 @@ def test_planning_rasters_are_layers_drawn_north_up(cache, tmp_path):
 
     layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
     assert "daily:t:pressure" in layers and layers["daily:t:pressure"]["dataset"] == "carra2"
-    bed = layers[f"planning:{REGION}:maffezzoli:bed"]
-    assert (bed["dataset"], bed["region"], bed["product"], bed["crs"]) == (
+    thickness = layers[f"planning:{REGION}:maffezzoli:thickness"]
+    assert (thickness["dataset"], thickness["region"], thickness["product"], thickness["crs"]) == (
         "s4f_planning",
         REGION,
         "maffezzoli",
         "EPSG:5936",
     )
-    assert (bed["frequency"], bed["units"], bed["colormap"], bed["levels"]) == ("static", "m", "terrain", [])
-    assert -180 <= bed["center"][0] <= 180 and 40 < bed["center"][1] < 90
+    assert (thickness["frequency"], thickness["units"], thickness["colormap"], thickness["levels"]) == (
+        "static",
+        "m",
+        "viridis",
+        [],
+    )
+    assert -180 <= thickness["center"][0] <= 180 and 40 < thickness["center"][1] < 90
 
-    which = {"dataset": "s4f_planning", "region": REGION, "product": "maffezzoli", "variable": "bed"}
+    which = {"dataset": "s4f_planning", "region": REGION, "product": "maffezzoli", "variable": "thickness"}
     # The raster's own box (8 x 6 cells of 100 m) plus as much again to its east, in its own projection.
     view = {"crs": "EPSG:5936", "bbox": "1000,2000,2600,2600"}
     info = client.get("/api/field", params={**which, **view}).json()
@@ -500,6 +506,9 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
         tmp_path / "its_07_landice.tif", "w", **where, **{**profile, "dtype": "uint8", "nodata": 0}
     ) as out:
         out.write(ice, 1)
+    for name, component in (("vx", 30), ("vy", -40)):
+        with rasterio.open(tmp_path / f"its_07_{name}.tif", "w", **where, **profile) as out:
+            out.write(np.where(speed == -32767, speed, component).astype("int16"), 1)
     remote = {
         "url": str(tmp_path / "its_{region}_{field}.tif"),
         "field": "v",
@@ -515,13 +524,14 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
     client = TestClient(create_app(db))
 
     layers = [layer for layer in client.get("/api/catalog").json()["layers"] if layer["dataset"] == "its_live"]
-    assert [layer["id"] for layer in layers] == ["its_live:07:v"]  # region 01 has no file
+    assert [layer["id"] for layer in layers] == [f"its_live:{name}" for name in rasters.ITS_LIVE_VARIABLES]
+    assert layers[0]["regions"] == {"07": "Svalbard"}  # region 01 has no file
     assert (layers[0]["frequency"], layers[0]["crs"], layers[0]["units"]) == ("static", "EPSG:3413", "m year^-1")
 
     assert (layers[0]["colormap"], layers[0]["range"]) == ("cmg.speed", [10.0, 1000.0])
     assert client.get("/api/colorbar", params={"colormap": "cmg.speed"}).status_code == 200
 
-    chosen = {"dataset": "its_live", "region": "07", "product": "v2.1", "variable": "v"}
+    chosen = {"dataset": "its_live", "variable": "v"}  # every region there is, as one layer
     info = client.get("/api/field", params=chosen).json()
     assert info["vmin"] == info["vmax"] == 250.0 or info["vmin"] <= 250.0 <= info["vmax"]
 
@@ -536,4 +546,314 @@ def test_its_live_speeds_are_layers_read_from_their_url(cache, tmp_path, monkeyp
     assert at["values"] == [250.0]
     off = client.get("/api/point", params={**chosen, "x": "606600", "y": "-902000", "crs": "EPSG:3413"}).json()
     assert off["values"] == [None]
+
+    # The velocity for the flow lines: as stored where the map is in the mosaic's projection ...
+    def vectors(crs: str, bbox: str) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Ask for the velocity field of a view.
+
+        Parameters
+        ----------
+        crs : str
+            Projection of the view.
+        bbox : str
+            Its bounding box.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            The components along the view's axes.
+        """
+        answer = client.get("/api/flow", params={"bbox": bbox, "crs": crs, "width": "60", "height": "40"}).json()
+        u, v = (np.frombuffer(base64.b64decode(answer[name]), "<f4").reshape(40, 60) for name in ("u", "v"))
+        return u, v
+
+    u, v = vectors("EPSG:3413", view["bbox"])
+    assert np.isnan(u[:, :8]).all() and np.isnan(u[:, 47:]).all()  # no value, and off the ice
+    assert np.allclose(u[:, 12:43], 30.0) and np.allclose(v[:, 12:43], -40.0)
+    # ... and turned where it is in another.
+    corners = Transformer.from_crs("EPSG:3413", "EPSG:5936", always_xy=True).transform_bounds(
+        600_000.0, -904_800.0, 607_200.0, -900_000.0
+    )
+    u, v = vectors("EPSG:5936", ",".join(str(c) for c in corners))
+    moving = np.isfinite(u)
+    assert moving.any() and (v[moving] > 30.0).all()  # the two projections are about 105 degrees apart
+    # Map units per year, so the speed changes by the few per cent the two map scales differ.
+    assert np.allclose(np.hypot(u[moving], v[moving]), 50.0, rtol=0.05)
     assert client.get("/api/render", params={**chosen, **view, "region": "01"}).status_code == 404
+
+
+def test_fields_on_another_grid_are_layers_too(cache, tmp_path):
+    """
+    A variable whose files are on a grid of their own, like CARRA2's snow fields, is listed and drawn.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    stem = "_cds_reanalysis-pan-carra-means"
+    write_cds_file(
+        cache / "snow_depth" / f"{stem}_snow_depth_0c19ef09_2000.nc", ["sde"], days(2000), value=2.5, extra=3
+    )
+    db = tmp_path / "snow4flow.db"
+    with Catalog(db) as catalog:
+        carra2.ingest(catalog, cache)
+    client = TestClient(create_app(db))
+
+    described = client.get("/api/catalog").json()
+    layers = {layer["id"]: layer for layer in described["layers"]}
+    assert layers["daily:sde:single"]["years"] == [2000]
+    assert "daily:t:pressure" in layers  # the fields on the main grid are still there
+
+    chosen = {"frequency": "daily", "variable": "sde", "date": "2000-01-10"}
+    info = client.get("/api/field", params=chosen).json()
+    assert info["vmin"] == 2.5  # a constant field; the upper limit is padded
+    left, bottom, right, top = described["extent"]
+    view = {"bbox": f"{left},{bottom},{right},{top}", "width": "64", "height": "64"}
+    assert client.get("/api/render", params={**chosen, **view}).status_code == 200
+
+
+def test_a_file_that_cannot_be_read_is_reported_as_json(cache, tmp_path):
+    """
+    Check that a catalogued raster that has gone missing is reported as a JSON error.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "bed", 10.0)
+    with Catalog(db) as catalog:
+        carra2.ingest(catalog, cache)
+        s4f_planning.ingest(catalog, runs)
+    for path in runs.rglob("*.tif"):
+        path.unlink()
+    client = TestClient(create_app(db))
+
+    which = {"dataset": "s4f_planning", "region": REGION, "product": "maffezzoli", "variable": "bed"}
+    response = client.get("/api/field", params={**which, "crs": "EPSG:5936", "bbox": "1000,2000,2600,2600"})
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    assert "bed" in response.json()["error"]
+
+
+def test_surface_elevation_is_one_layer_over_the_regions(tmp_path):
+    """
+    Check that the surface elevation is a layer of its own, drawn for one region or for all.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    other = "S4F_target_03"
+    write_product(runs / "frank", "surface", 100.0)
+    write_product(runs / "maffezzoli", "surface", 500.0)  # the same region from a later run by name: not used
+    write_product(runs / "maffezzoli", "surface", 900.0, region=other, crs="EPSG:3413")
+    write_product(runs / "maffezzoli", "dh", -3.0)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
+    assert f"planning:{REGION}:maffezzoli:dh" in layers
+    assert not [name for name in layers if name.startswith("planning:") and name.endswith(":surface")]
+    surface = layers["surface"]
+    assert (surface["dataset"], surface["variable"], surface["colormap"]) == ("surface", "surface", "cmg.aktopo")
+    assert surface["units"] == "m" and sorted(surface["regions"]) == [REGION, other]
+    assert surface["range"] == [0.0, 3500.0]
+
+    # Both test rasters fill the same box of coordinates, each in its own projection.
+    which = {"dataset": "surface", "variable": "surface"}
+    at = {"x": 1400.0, "y": 2300.0}
+    first = client.get("/api/point", params={**which, **at, "region": REGION, "crs": "EPSG:5936"}).json()
+    assert 100.0 <= first["values"][0] <= 105.0
+    second = client.get("/api/point", params={**which, **at, "region": other, "crs": "EPSG:3413"}).json()
+    assert 900.0 <= second["values"][0] <= 905.0
+    # Without a region every raster is tried: the one the point falls on answers.
+    assert client.get("/api/point", params={**which, **at, "crs": "EPSG:3413"}).json()["values"] == second["values"]
+    # A region alone shows nothing of the others.
+    assert client.get("/api/point", params={**which, **at, "region": REGION, "crs": "EPSG:3413"}).json()["values"] == [
+        None
+    ]
+
+    view = {"crs": "EPSG:3413", "bbox": "1000,2000,1800,2600"}
+    info = client.get("/api/field", params={**which, **view}).json()
+    assert info["units"] == "m" and 900.0 <= info["vmin"] < info["vmax"] <= 905.0
+    image = client.get("/api/render", params={**which, **view, "width": 8, "height": 6, "vmin": 900, "vmax": 905})
+    assert (np.asarray(Image.open(io.BytesIO(image.content)))[..., 3] == 255).all()
+    assert client.get("/api/field", params={**which, **view, "region": "S4F_target_07"}).status_code == 404
+
+
+def test_basal_topography_is_one_layer_per_thickness_product(tmp_path):
+    """
+    Check that the basal topography is a layer of its own, read for one ice-thickness product.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "frank", "bed", 100.0)
+    write_product(runs / "maffezzoli", "bed", 500.0)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
+    assert not [name for name in layers if name.startswith("planning:")]
+    bed = layers["bed"]
+    assert (bed["dataset"], bed["colormap"], bed["units"]) == ("bed", "cmg.akbathtopo", "m")
+    assert bed["range"] == [-2000.0, 3500.0]
+    assert bed["products"] == ["maffezzoli", "frank"] and list(bed["regions"]) == [REGION]
+
+    which = {"dataset": "bed", "variable": "bed", "x": 1400.0, "y": 2300.0, "crs": "EPSG:5936"}
+    values = {
+        name: client.get("/api/point", params={**which, **more}).json()["values"][0]
+        for name, more in {
+            "default": {},
+            "maffezzoli": {"product": "maffezzoli", "region": REGION},
+            "frank": {"product": "frank"},
+        }.items()
+    }
+    assert 500.0 <= values["default"] <= 505.0  # Maffezzoli unless told otherwise
+    assert values["maffezzoli"] == values["default"] and 100.0 <= values["frank"] <= 105.0
+    assert client.get("/api/point", params={**which, "product": "millan"}).status_code == 404
+
+
+def test_heights_are_a_grid_of_numbers(tmp_path):
+    """
+    Check that ``/api/heights`` sends a static raster over a box, with NaN outside it.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "surface", 100.0)  # 100 in the south, 105 in the north
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    # The raster's own box (8 x 6 cells of 100 m) plus as much again to its east.
+    query = {"dataset": "surface", "variable": "surface", "crs": "EPSG:5936", "bbox": "1000,2000,2600,2600"}
+    grid = client.get("/api/heights", params={**query, "width": 16, "height": 6}).json()
+    assert (grid["width"], grid["height"], grid["bbox"]) == (16, 6, [1000.0, 2000.0, 2600.0, 2600.0])
+    values = np.frombuffer(base64.b64decode(grid["values"]), "<f4").reshape(6, 16)
+    assert np.isfinite(values[:, :8]).all() and np.isnan(values[:, 8:]).all()
+    assert values[0, 0] > values[5, 0] and 100.0 <= values.min(where=np.isfinite(values), initial=np.inf)  # north first
+    assert client.get("/api/heights", params={"dataset": "surface", "variable": "surface"}).status_code == 400
+
+
+def test_glacier_surface_is_one_layer_in_one_colour(tmp_path):
+    """
+    Check that the surface inside the glacier outlines is a layer of its own, drawn white.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "surface_clipped", 100.0)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
+    assert list(layers) == ["surface_clipped"]
+    assert (layers["surface_clipped"]["dataset"], layers["surface_clipped"]["colormap"]) == ("surface_clipped", "white")
+
+    # The raster's own box (8 x 6 cells of 100 m) plus as much again to its east.
+    query = {"dataset": "surface_clipped", "variable": "surface_clipped", "crs": "EPSG:5936"}
+    view = {"bbox": "1000,2000,2600,2600", "width": 16, "height": 6, "colormap": "white"}
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **view}).content)))
+    assert (image[:, :8] == 255).all() and (image[:, 8:, 3] == 0).all()
+    strip = np.asarray(Image.open(io.BytesIO(client.get("/api/colorbar", params={"colormap": "white"}).content)))
+    assert (strip == 255).all()
+
+
+def test_a_small_glacier_survives_a_wide_view(tmp_path):
+    """
+    Check that one cell with a value among empty ones is still drawn in a view of a wide area.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    import rasterio  # pylint: disable=import-outside-toplevel
+
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    path = write_product(runs / "maffezzoli", "surface_clipped", 100.0)
+    with rasterio.open(path, "r+") as file:
+        values = np.full(file.shape, np.nan, "float32")
+        values[2, 3] = 1200.0
+        file.nodata = np.nan
+        file.write(values, 1)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    query = {"dataset": "surface_clipped", "variable": "surface_clipped", "crs": "EPSG:5936", "colormap": "white"}
+    # The raster is 800 m across; a pixel of this view is about as wide.
+    wide = {"bbox": "-20000,-10000,30000,15000", "width": 64, "height": 32}
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **wide}).content)))
+    assert 1 <= (image[..., 3] > 0).sum() <= 4
+    close = {"bbox": "1000,2000,1800,2600", "width": 8, "height": 6}
+    image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **close}).content)))
+    assert (image[..., 3] > 0).sum() == 1
+
+
+def test_heights_can_be_drawn_as_a_shaded_relief(tmp_path):
+    """
+    Check that ``hillshade`` darkens slopes turned away from the north-western sun, and only on heights.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "surface_clipped", 100.0)  # rising to the north: the slope faces south
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    query = {"dataset": "surface_clipped", "variable": "surface_clipped", "crs": "EPSG:5936", "colormap": "white"}
+    view = {"bbox": "1000,2000,2600,2600", "width": 16, "height": 6}
+    flat = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **view}).content)))
+    shaded = np.asarray(
+        Image.open(io.BytesIO(client.get("/api/render", params={**query, **view, "hillshade": 50}).content))
+    )
+    assert (flat[:, :8] == 255).all()
+    assert (shaded[:, :8, :3] < 255).all() and (shaded[:, :8, 3] == 255).all()  # darker, still opaque
+    assert (shaded[..., 3] == flat[..., 3]).all()
+
+
+def test_hillshade_is_lit_from_the_north_west():
+    """Check the direction of the light and that flat ground keeps its colour."""
+    rows, columns = np.indices((5, 5), dtype=float)
+    spacing = (1.0, 1.0)
+    assert np.allclose(api.hillshade(np.zeros((5, 5)), spacing), 1.0)
+    facing_west = api.hillshade(columns, spacing)  # rising to the east
+    facing_east = api.hillshade(-columns, spacing)
+    facing_north = api.hillshade(rows, spacing)  # rows run south: rising to the south
+    assert (facing_west > 1.0).all() and (facing_east < 1.0).all() and (facing_north > 1.0).all()
+    assert np.allclose(api.hillshade(np.full((3, 3), np.nan), spacing), 1.0)

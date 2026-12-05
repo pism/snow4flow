@@ -27,6 +27,23 @@ logger = logging.getLogger(__name__)
 #: Dataset name of the ITS_LIVE layers.
 ITS_LIVE = "its_live"
 
+#: Name of the surface elevation layer: the planning rasters' ``surface`` of every region, as one layer.
+SURFACE = "surface"
+
+#: Name of the basal topography layer: the planning rasters' ``bed`` of every region, as one
+#: layer per ice-thickness product.
+BED = "bed"
+
+#: Name of the glacier surface layer: the planning rasters' ``surface_clipped`` (the surface
+#: inside the glacier outlines) of every region, as one layer drawn in one colour.
+GLACIERS = "surface_clipped"
+
+#: The layers that are one raster per region, shown as one layer: bottom to top.
+MOSAICS = (SURFACE, BED, GLACIERS)
+
+#: Ice-thickness product the basal topography starts with, where it has been catalogued.
+BED_PRODUCT = "maffezzoli"
+
 
 class Remote(TypedDict):
     """
@@ -80,13 +97,18 @@ RETRY_AFTER = 300.0
 
 #: Colour map per variable; anything else gets viridis.
 COLORMAPS = {
-    "surface": "terrain",
-    "surface_clipped": "terrain",
-    "bed": "terrain",
+    "surface": "cmg.aktopo",
+    "surface_clipped": "white",  # one colour: the glaciers stand out against the terrain
+    "bed": "cmg.akbathtopo",
     "thickness": "viridis",
     "dh": "RdBu",
     "dh_err": "magma",
     "v": "cmg.speed",
+    "v_error": "magma",
+    "vx": "RdBu_r",
+    "vy": "RdBu_r",
+    "vx_error": "magma",
+    "vy_error": "magma",
     "its_live_v": "cmg.speed",
     "its_live_vx": "RdBu_r",
     "its_live_vy": "RdBu_r",
@@ -99,17 +121,42 @@ COLORMAPS = {
     "carra2_precipitation_1990_2019": "Blues",
 }
 
+#: ITS_LIVE fields on offer and what they are called. The components are along the axes of the
+#: mosaics' own grid (EPSG:3413), not along the map's.
+ITS_LIVE_VARIABLES = {
+    "v": "Ice speed",
+    "v_error": "Ice speed error",
+    "vx": "Ice velocity, x component",
+    "vy": "Ice velocity, y component",
+    "vx_error": "Ice velocity error, x component",
+    "vy_error": "Ice velocity error, y component",
+}
+
 #: Colour range a variable starts with, in its units; anything else is fitted to the view.
-RANGES = {"v": (10.0, 1000.0), "its_live_v": (10.0, 1000.0)}
+RANGES = {
+    "v": (10.0, 1000.0),
+    "its_live_v": (10.0, 1000.0),
+    "surface": (0.0, 3500.0),
+    "bed": (-2000.0, 3500.0),
+    "surface_clipped": (0.0, 3500.0),
+}
 
 #: Variables coloured around zero.
-SIGNED = ("dh", "its_live_vx", "its_live_vy")
+SIGNED = ("dh", "its_live_vx", "its_live_vy", "vx", "vy")
 
 #: Variables that are classes, not quantities: never interpolated.
 CATEGORICAL = ("land_ice_area_fraction_retreat", "ftt_mask")
 
 #: Variables that are 0 wherever there is nothing to show (no ice): zeros are left clear.
 ZERO_IS_EMPTY = ("thickness",)
+
+#: Variables that hold values in scattered patches (glaciers) among cells without a value. The
+#: overviews of the planning files lose such patches, since a cell without a value empties the
+#: coarser cell it falls in, so these are not read through the overviews.
+PATCHY = ("surface_clipped",)
+
+#: How much coarser than the file the grid kept for wide views of a :data:`PATCHY` variable is.
+COARSE = 8
 
 #: Files kept open, counting each overview level of a file.
 OPEN_SIZE = 48
@@ -140,6 +187,7 @@ class Rasters:
         """
         self.db = db
         self._open: OrderedDict[tuple[str, int | None], Any] = OrderedDict()
+        self._coarse: dict[str, tuple[Any, Any]] = {}  # path -> (memory file, its open dataset)
         self._remote: dict[str, dict[str, Any]] = {}
         self._failed: dict[str, float] = {}
         self._lock = threading.Lock()  # a GDAL dataset must not be read from two threads at once
@@ -160,6 +208,44 @@ class Rasters:
         """
         with Catalog(self.db, readonly=True) as catalog:
             return catalog.select_assets(dataset=s4f_planning.NAME, **{"region": "*", **filters})
+
+    def mosaic(self, variable: str, region: str | None = None, product: str | None = None) -> list[dict[str, Any]]:
+        """
+        Find the rasters of one variable that together cover the regions, one per region.
+
+        Parameters
+        ----------
+        variable : str
+            Variable name.
+        region : str, optional
+            Region id, to keep that region alone.
+        product : str, optional
+            Ice-thickness product, to keep its runs alone. Without it, where
+            several runs of a region hold the variable, the first product by
+            name is taken: right for the surface, which does not depend on it.
+
+        Returns
+        -------
+        list of dict
+            Asset records, sorted by region.
+        """
+        found: dict[str, dict[str, Any]] = {}
+        for asset in sorted(self._assets(variable=variable), key=lambda a: (a["region_key"], str(a["product"]))):
+            if region in (None, "", asset["region_key"]) and product in (None, "", asset["product"]):
+                found.setdefault(asset["region_key"], asset)
+        return list(found.values())
+
+    def bed_products(self) -> list[str]:
+        """
+        List the ice-thickness products a basal topography has been catalogued for.
+
+        Returns
+        -------
+        list of str
+            Product names, :data:`BED_PRODUCT` first if it is among them.
+        """
+        products = sorted({str(asset["product"]) for asset in self._assets(variable=BED)})
+        return sorted(products, key=lambda name: name != BED_PRODUCT)
 
     def remote_assets(self) -> list[dict[str, Any]]:
         """
@@ -206,7 +292,12 @@ class Rasters:
             One layer per region, ice-thickness product and variable, shaped
             like the CARRA2 layers of the viewer's catalog, with ``region``,
             ``product``, the file's ``crs``, its ``center`` (longitude, latitude) and the
-            colour ``range`` it starts with, if it has one.
+            colour ``range`` it starts with, if it has one. The surface elevation
+            and the basal topography are not among them: each is one layer of
+            its own (:data:`MOSAICS`; so is the surface inside the glacier outlines) over every region that has it,
+            listed under ``regions``; the basal topography also lists the
+            ice-thickness ``products`` it can be shown for. The ITS_LIVE fields
+            follow, one layer each.
         """
         from pyproj import Transformer  # pylint: disable=import-outside-toplevel
 
@@ -215,6 +306,8 @@ class Rasters:
         layers = []
         for asset in self._assets():
             (name,) = asset["variables"]
+            if name in MOSAICS:
+                continue  # shown as one layer over all regions, below
             info = described.get(name, {})
             xmin, ymin, xmax, ymax = asset["bbox"]
             to_geographic = Transformer.from_crs(asset["crs"], "EPSG:4326", always_xy=True)
@@ -241,30 +334,57 @@ class Rasters:
                 }
             )
         layers = sorted(layers, key=lambda layer: (layer["region"], layer["product"] or "", layer["variable"]))
-        for asset in self.remote_assets():
-            xmin, ymin, xmax, ymax = asset["bbox"]
-            to_geographic = Transformer.from_crs(asset["crs"], "EPSG:4326", always_xy=True)
-            place = REMOTE["regions"][asset["region_key"]]
+        products = self.bed_products()
+        for name in MOSAICS:
+            parts = self.mosaic(name)
+            if not parts:
+                continue
+            info = described.get(name, {})
             layers.append(
                 {
-                    "id": ":".join((ITS_LIVE, asset["region_key"], "v")),
-                    "dataset": ITS_LIVE,
+                    "id": name,
+                    "dataset": name,
                     "frequency": "static",
-                    "variable": "v",
+                    "variable": name,
                     "level_type": "single",
-                    "region": asset["region_key"],
-                    "product": asset["product"],
-                    "source_name": "v",
-                    "long_name": f"ITS_LIVE ice speed, {place} (RGI {asset['region_key']})",
-                    "units": "m year^-1",
-                    "colormap": COLORMAPS["v"],
-                    "range": RANGES["v"],
+                    "region": None,  # every region that has it, as one layer
+                    "product": None,
+                    "source_name": name,
+                    "long_name": info.get("long_name") or name,
+                    "units": info.get("units"),
+                    "colormap": COLORMAPS[name],
+                    "range": RANGES.get(name),
                     "levels": [],
                     "years": [],
                     "time_start": None,
                     "time_end": None,
-                    "crs": asset["crs"],
-                    "center": list(to_geographic.transform((xmin + xmax) / 2, (ymin + ymax) / 2)),
+                    "crs": parts[0]["crs"],
+                    "regions": {a["region_key"]: a["region_key"] for a in parts},
+                    "products": products if name == BED else [],
+                }
+            )
+        remote = self.remote_assets()
+        for name, long_name in ITS_LIVE_VARIABLES.items() if remote else ():
+            layers.append(
+                {
+                    "id": ":".join((ITS_LIVE, name)),
+                    "dataset": ITS_LIVE,
+                    "frequency": "static",
+                    "variable": name,
+                    "level_type": "single",
+                    "region": None,  # every region on offer, as one layer
+                    "product": remote[0]["product"],
+                    "source_name": name,
+                    "long_name": long_name,
+                    "units": "m year^-1",
+                    "colormap": COLORMAPS.get(name, "viridis"),
+                    "range": RANGES.get(name),
+                    "levels": [],
+                    "years": [],
+                    "time_start": None,
+                    "time_end": None,
+                    "crs": remote[0]["crs"],
+                    "regions": {a["region_key"]: REMOTE["regions"][a["region_key"]] for a in remote},
                 }
             )
         return layers
@@ -278,13 +398,15 @@ class Rasters:
         Parameters
         ----------
         region : str
-            Region id.
+            Region id. For ITS_LIVE, the surface elevation and the basal topography
+            it may be left out, which gives every region as one layer.
         product : str
-            Ice-thickness product of the run.
+            Ice-thickness product of the run. The basal topography takes the first of
+            :meth:`bed_products` if it is left out; the surface elevation does not use it.
         variable : str
             Variable name.
         dataset : str
-            ``s4f_planning`` or :data:`ITS_LIVE`.
+            ``s4f_planning``, :data:`ITS_LIVE` or one of :data:`MOSAICS`.
 
         Returns
         -------
@@ -297,7 +419,18 @@ class Rasters:
             If there is no such file.
         """
         if dataset == ITS_LIVE:
-            found = [a for a in self.remote_assets() if a["region_key"] == region and variable == "v"]
+            parts = [
+                {**a, "path": REMOTE["url"].format(region=a["region_key"], field=variable), "variables": [variable]}
+                for a in self.remote_assets()
+                if variable in ITS_LIVE_VARIABLES and region in (None, "", a["region_key"])
+            ]
+            # Several regions are one layer: each is read where the view reaches it.
+            found = [{**parts[0], "parts": parts}] if parts else []
+        elif dataset in MOSAICS:
+            if dataset == BED:
+                product = product or next(iter(self.bed_products()), None)
+            parts = self.mosaic(dataset, region, product if dataset == BED else None)
+            found = [{**parts[0], "dataset": dataset, "parts": parts}] if parts else []
         else:
             found = self._assets(region=region or "*", product=product, variable=variable) if variable else []
         if len(found) != 1:
@@ -369,6 +502,95 @@ class Rasters:
         suitable = [i for i, factor in enumerate(factors) if factor * abs(full.res[0]) <= pixel]
         return self._source(asset, suitable[-1]) if suitable else full
 
+    def _patches(self, asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str, width: int) -> Any:
+        """
+        Return a :data:`PATCHY` file opened so that its patches survive. Call with the lock held.
+
+        A close view reads the file itself. A wide one reads a grid :data:`COARSE`
+        times coarser, each cell the mean of the values it covers, however few.
+        That grid is worked out from the whole file the first time it is needed,
+        which takes some seconds for a large region, and kept in memory.
+
+        Parameters
+        ----------
+        asset : dict
+            An asset record.
+        bbox : tuple of float
+            ``xmin, ymin, xmax, ymax`` of the image in ``crs``.
+        crs : str
+            Projection of the image.
+        width : int
+            Image width, pixels.
+
+        Returns
+        -------
+        rasterio.DatasetReader
+            The file, or the coarse grid made from it.
+        """
+        from affine import Affine  # pylint: disable=import-outside-toplevel
+        from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+        from rasterio.enums import Resampling  # pylint: disable=import-outside-toplevel
+        from rasterio.io import MemoryFile  # pylint: disable=import-outside-toplevel
+        from rasterio.vrt import WarpedVRT  # pylint: disable=import-outside-toplevel
+
+        full = self._source(asset)
+        try:
+            left, _, right, _ = Transformer.from_crs(crs, full.crs, always_xy=True).transform_bounds(*bbox)
+        except Exception:  # pylint: disable=broad-exception-caught  # a view that reaches beyond the projection
+            left, right = full.bounds.left, full.bounds.right
+        if (right - left) / width <= COARSE / 2 * abs(full.res[0]):
+            return full
+        if asset["path"] not in self._coarse:
+            logger.info("reducing %s for wide views", asset["path"])
+            rows, columns = -(-full.height // COARSE), -(-full.width // COARSE)
+            transform = full.transform * Affine.scale(COARSE)
+            with WarpedVRT(
+                full, crs=full.crs, transform=transform, width=columns, height=rows, resampling=Resampling.average
+            ) as reduced:
+                values = reduced.read(1, out_dtype="float32", masked=True).filled(np.nan)
+            memory = MemoryFile()
+            with memory.open(
+                driver="GTiff",
+                width=columns,
+                height=rows,
+                count=1,
+                dtype="float32",
+                crs=full.crs,
+                transform=transform,
+                nodata=np.nan,
+            ) as target:
+                target.write(values, 1)
+            self._coarse[asset["path"]] = (memory, memory.open())
+        return self._coarse[asset["path"]][1]
+
+    @staticmethod
+    def _reaches(asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str) -> bool:
+        """
+        Tell whether a view reaches a raster.
+
+        Parameters
+        ----------
+        asset : dict
+            An asset record.
+        bbox : tuple of float
+            ``xmin, ymin, xmax, ymax`` of the view in ``crs``.
+        crs : str
+            Projection of the view.
+
+        Returns
+        -------
+        bool
+            False only when the view certainly lies outside the raster.
+        """
+        from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+
+        try:
+            left, bottom, right, top = Transformer.from_crs(crs, asset["crs"], always_xy=True).transform_bounds(*bbox)
+        except Exception:  # pylint: disable=broad-exception-caught  # a view that reaches beyond the projection
+            return True
+        xmin, ymin, xmax, ymax = asset["bbox"]
+        return right >= xmin and left <= xmax and top >= ymin and bottom <= ymax
+
     def image(
         self, asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str, width: int, height: int
     ) -> np.ndarray:
@@ -398,6 +620,14 @@ class Rasters:
         from rasterio.transform import from_bounds  # pylint: disable=import-outside-toplevel
         from rasterio.vrt import WarpedVRT  # pylint: disable=import-outside-toplevel
 
+        if "parts" in asset:
+            merged = np.full((height, width), np.nan, dtype="float32")
+            for part in asset["parts"]:
+                if self._reaches(part, bbox, crs):
+                    values = self.image(part, bbox, crs, width, height)
+                    merged = np.where(np.isnan(merged), values, merged)
+            return merged
+
         def read(what: dict[str, Any], resampling: Any) -> tuple[np.ndarray, np.ndarray]:
             """
             Read a file warped onto the image.
@@ -414,15 +644,19 @@ class Rasters:
             tuple of numpy.ndarray
                 The values, and where the file has a value.
             """
-            source = self._overview(what, bbox, crs, width)
+            patchy = what.get("variables", [None])[0] in PATCHY
+            source = (self._patches if patchy else self._overview)(what, bbox, crs, width)
             with WarpedVRT(
                 source,
                 crs=crs,
                 transform=from_bounds(*bbox, width, height),
                 width=width,
                 height=height,
-                resampling=resampling,
+                resampling=Resampling.average if patchy else resampling,  # the mean keeps a cell with any value
                 add_alpha=True,
+                # The alpha band, not a NoData value, says what is covered: start from zeros, as GDAL
+                # warns about (and will refuse) starting from a NoData value the output does not have.
+                init_dest=0,
             ) as vrt:
                 # The alpha band says where the raster has a value.
                 return vrt.read(1, out_dtype="float32"), vrt.read(vrt.count) > 0
@@ -437,6 +671,59 @@ class Rasters:
         if asset["variables"][0] in ZERO_IS_EMPTY:
             values[values <= 0.0] = np.nan
         return values
+
+    def flow(
+        self, bbox: tuple[float, float, float, float], crs: str, width: int, height: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Read the ITS_LIVE velocity as it appears in a map image, as vectors along the map's axes.
+
+        The mosaics hold components along the axes of their own grid. Each
+        vector is turned into the map's projection by moving its cell centre
+        along it in the mosaics' projection and seeing where that lands on the
+        map, as pism-terra does for its velocity observations.
+
+        Parameters
+        ----------
+        bbox : tuple of float
+            ``xmin, ymin, xmax, ymax`` of the image in ``crs``.
+        crs : str
+            Projection of the image.
+        width, height : int
+            Image size, pixels.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            ``u`` and ``v``: ``(height, width)`` float32 components along the
+            image's x and y axes, in map metres per year, top row first; NaN off the ice.
+
+        Raises
+        ------
+        NotAvailable
+            If the mosaics cannot be reached.
+        """
+        from pyproj import Transformer  # pylint: disable=import-outside-toplevel
+
+        vx_asset = self.asset(None, None, "vx", dataset=ITS_LIVE)
+        vx = self.image(vx_asset, bbox, crs, width, height)
+        vy = self.image(self.asset(None, None, "vy", dataset=ITS_LIVE), bbox, crs, width, height)
+        to_source = Transformer.from_crs(crs, vx_asset["crs"], always_xy=True)
+        if to_source.source_crs == to_source.target_crs:
+            return vx, vy
+        xmin, ymin, xmax, ymax = bbox
+        x = xmin + (np.arange(width) + 0.5) * (xmax - xmin) / width
+        y = ymax - (np.arange(height) + 0.5) * (ymax - ymin) / height
+        map_x, map_y = np.meshgrid(x, y)
+        source_x, source_y = to_source.transform(map_x, map_y)
+        ice = np.isfinite(vx) & np.isfinite(vy)
+        years = 1.0  # short against any curvature of the projections
+        ahead_x, ahead_y = Transformer.from_crs(vx_asset["crs"], crs, always_xy=True).transform(
+            source_x + years * np.where(ice, vx, 0.0), source_y + years * np.where(ice, vy, 0.0)
+        )
+        u = np.where(ice, (ahead_x - map_x) / years, np.nan).astype("float32")
+        v = np.where(ice, (ahead_y - map_y) / years, np.nan).astype("float32")
+        return u, v
 
     def value(self, asset: dict[str, Any], x: float, y: float, crs: str) -> dict[str, Any]:
         """
@@ -459,6 +746,17 @@ class Rasters:
         """
         from pyproj import Transformer  # pylint: disable=import-outside-toplevel
 
+        if "parts" in asset:
+            found: dict[str, Any] = {}
+            for part in asset["parts"]:
+                if self._reaches(part, (x, y, x, y), crs):
+                    found = self.value(part, x, y, crs)
+                    if found["value"] is not None:
+                        break
+            if not found:
+                longitude, latitude = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(x, y)
+                found = {"value": None, "latitude": latitude, "longitude": longitude}
+            return found
         fx, fy = Transformer.from_crs(crs, asset["crs"], always_xy=True).transform(x, y)
         longitude, latitude = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(x, y)
         import rasterio  # pylint: disable=import-outside-toplevel

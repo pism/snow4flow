@@ -35,12 +35,27 @@
   button:hover { border-color: var(--accent); }
   .check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); margin: 0; }
   .check input { margin: 0; }
-  #legend img { width: 100%; height: 12px; display: block; border-radius: 3px; image-rendering: pixelated; }
-  #legend .ends { display: flex; justify-content: space-between; font-size: 12px; font-variant-numeric: tabular-nums; }
-  #status { font-size: 12px; color: var(--muted); min-height: 2.8em; }
-  #status.error { color: var(--error); }
+  #status, .status { font-size: 12px; color: var(--muted); }
+  #status.error, .status.error { color: var(--error); }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 6px; font-weight: 600; }
+  .panel { border: 1px solid var(--line); border-radius: 8px; margin-top: 6px; }
+  .panel > .head { padding: 8px 10px; font-weight: 600; }
+  .panel > .options { display: none; flex-direction: column; gap: 10px; padding: 2px 10px 10px; }
+  .panel.on > .options { display: flex; }
+  .options label { margin-bottom: 0; }
+  .options label > select, .options label > input[type=range] { margin-top: 4px; }
+  .legend img { width: 100%; height: 12px; display: block; border-radius: 3px; image-rendering: pixelated; }
+  .legend .ends { display: flex; justify-content: space-between; font-size: 12px; font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; }
+  #values { font-size: 13px; font-variant-numeric: tabular-nums; }
+  #values div { margin-top: 2px; }
   main { flex: 1; position: relative; min-width: 0; }
   #map { position: absolute; inset: 0; background: var(--map); }
+  #flow { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #scene { position: absolute; inset: 0; background: var(--map); display: none; }
+  #scene canvas { display: block; width: 100%; height: 100%; }
+  #viewOptions { display: none; flex-direction: column; gap: 8px; margin-top: 8px; }
+  #viewOptions.on { display: flex; }
   #chart { position: absolute; left: 12px; right: 12px; bottom: 12px; background: var(--panel);
            border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: none; }
   #chart header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 13px; }
@@ -61,7 +76,7 @@
 <aside>
   <div>
     <h1>Snow4Flow data</h1>
-    <div class="sub">CARRA2, planning rasters and ITS_LIVE speeds, drawn in each region's projection</div>
+    <div class="sub">CARRA2, ITS_LIVE ice velocity and planning rasters, drawn in each region's projection</div>
   </div>
   <div><label for="region">Region</label>
     <select id="region">
@@ -71,74 +86,69 @@
       <option value="arctic">Whole domain</option>
     </select>
   </div>
-  <div><label for="layer">Variable</label><select id="layer"></select></div>
-  <div id="levelBox"><label for="level">Pressure level (hPa)</label><select id="level"></select></div>
-  <div id="dateBox">
-    <label for="date">Date</label>
-    <div class="row">
-      <button id="prev" title="Previous time step" aria-label="Previous time step">&#9664;</button>
-      <input id="date" type="date">
-      <button id="next" title="Next time step" aria-label="Next time step">&#9654;</button>
+  <div>
+    <h2>View</h2>
+    <label class="check"><input id="view3d" type="checkbox"> 3D view</label>
+    <div id="viewOptions">
+      <label>Vertical exaggeration <span id="exagValue">5</span>&times;
+        <input id="exag" type="range" min="1" max="50" step="1" value="5"></label>
+      <div class="row"><button id="topView">Top view</button><button id="resetView">Reset view</button></div>
+      <div class="sub">Drag to turn, right-drag to move, scroll to zoom.</div>
     </div>
-  </div>
-  <div><label for="colormap">Colours</label>
-    <select id="colormap">
-      <option>viridis</option><option>RdYlBu_r</option><option>coolwarm</option><option>Blues</option>
-      <option>PuBu</option><option>inferno</option><option>magma</option><option>cividis</option>
-      <option>terrain</option><option>turbo</option><option>RdBu</option><option>RdBu_r</option>
-      <option>Greys</option><option>cmg.speed</option>
-    </select>
+    <div id="viewStatus" class="status"></div>
   </div>
   <div>
-    <label>Colour range</label>
-    <div class="row">
-      <input id="vmin" type="number" step="any" aria-label="Minimum">
-      <input id="vmax" type="number" step="any" aria-label="Maximum">
+    <h2>Layers</h2>
+    <div id="panels"></div>
+    <div style="margin-top:10px">
+      <label class="check"><input id="basemap" type="checkbox" checked> Base map</label>
+      <div id="outlineChecks"></div>
     </div>
-    <label class="check" style="margin-top:6px"><input id="auto" type="checkbox" checked> Fit to the field shown</label>
-  </div>
-  <div id="legend">
-    <img id="ramp" alt="">
-    <div class="ends"><span id="lmin"></span><span id="lunits"></span><span id="lmax"></span></div>
-  </div>
-  <div><label for="opacity">Opacity</label><input id="opacity" type="range" min="0" max="1" step="0.05" value="0.85" style="width:100%"></div>
-  <div>
-    <label class="check"><input id="showData" type="checkbox" checked> Data layer</label>
-    <label class="check"><input id="basemap" type="checkbox" checked> Base map</label>
-    <div id="outlineChecks"></div>
   </div>
   <div id="status">Loading catalog…</div>
-  <div class="sub">Click the map for a time series at that cell.</div>
+  <div class="sub">Click the map for the values there: a time series for CARRA2, one value for each other layer shown.</div>
 </aside>
 <main>
   <div id="map"></div>
+  <canvas id="flow" aria-hidden="true"></canvas>
+  <div id="scene"></div>
   <div id="chart">
     <header>
-      <div><strong id="ctitle"></strong> <span class="where" id="cwhere"></span></div>
-      <div class="row" style="flex:none"><span id="readout"></span><button id="cclose" aria-label="Close chart">&times;</button></div>
+      <div><strong id="cwhere"></strong></div>
+      <div class="row" style="flex:none"><span id="readout"></span><button id="cclose" aria-label="Close">&times;</button></div>
     </header>
+    <div id="values"></div>
+    <div id="ctitle" class="where" style="margin-top:6px"></div>
     <svg id="plot" viewBox="0 0 1000 170" preserveAspectRatio="none"></svg>
   </div>
 </main>
 
+<!-- three.js is fetched only when the 3D view is first switched on. -->
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+</script>
 <script src="https://cdn.jsdelivr.net/npm/proj4@2.12.1/dist/proj4.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/ol@10.2.1/dist/ol.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { layers: [], layer: null, clicked: null };
+const state = { clicked: null };
 // Regional views are drawn in the projection the simulations of that region use, turned so
 // north is up at `meridian`; the field is warped into it by the server. The whole Arctic is
-// shown on CARRA2's own grid. `box` is [west, south, east, north] in degrees.
+// shown on CARRA2's own grid. `box` is [west, south, east, north] in degrees; `rgi` is the RGI
+// region whose rasters go with the view.
 const REGIONS = {
-  alaska: { crs: "EPSG:5936", meridian: -150, box: [-170, 54, -130, 71.5] },
-  canada: { crs: "EPSG:3413", meridian: -80, box: [-100, 73, -60, 84] },
-  svalbard: { crs: "EPSG:3413", meridian: 20, box: [8, 76, 34, 81] },
+  alaska: { crs: "EPSG:5936", meridian: -150, box: [-170, 54, -130, 71.5], rgi: "01" },
+  canada: { crs: "EPSG:3413", meridian: -80, box: [-100, 73, -60, 84], rgi: "03" },
+  svalbard: { crs: "EPSG:3413", meridian: 20, box: [8, 76, 34, 81], rgi: "07" },
   arctic: { crs: "CARRA2", meridian: -30, box: null },
 };
+const COLORMAPS = ["viridis", "RdYlBu_r", "coolwarm", "Blues", "PuBu", "inferno", "magma", "cividis",
+  "terrain", "turbo", "RdBu", "RdBu_r", "Greys", "cmg.speed", "cmg.aktopo", "cmg.akbathtopo", "white"];
 const viewCrs = () => map.getView().getProjection().getCode();
-let gridExtent, outlineLayers = [];
+let gridExtent, outlineLayers = [], panels = [];
 const meridians = {};   // central meridian of each projection, degrees
-let map, dataLayer, dataSource, marker;
+let map, marker;
 const OUTLINE_COLOURS = { complexes: "#111111", glaciers: "#c2185b" };
 
 function setStatus(text, isError = false) {
@@ -153,82 +163,431 @@ function fmt(value) {
   return value.toFixed(a >= 100 ? 1 : 2);
 }
 
-// The date sent to the server: the day itself, or the first of the month for monthly fields.
-function selectedDate() {
-  const value = $("date").value;
-  if (!value || state.layer.frequency === "static") return null;
-  return state.layer.frequency === "monthly" ? value + "-01" : value;
-}
+// One entry of the Layers list: a switch, and behind it the options of that layer (which
+// variable, colours, colour range, opacity; level and date where the data have them). Each
+// layer is its own image on the map, so several can be shown at once.
+//   key      short name, used in ids
+//   title    what the switch says
+//   layers   the catalog layers this entry offers
+//   group    names the group a catalog layer is listed under
+//   name     names a catalog layer in the list
+function makePanel({ key, title, layers, group, name, on, extra, wire }) {
+  const root = document.createElement("section");
+  root.className = "panel";
+  root.innerHTML = `
+    <label class="check head"><input type="checkbox" class="on"> ${title}</label>
+    <div class="options">
+      <label>Variable<select class="layer"></select></label>
+      <label class="levelBox">Pressure level (hPa)<select class="level"></select></label>
+      <div class="dateBox">
+        <label for="date-${key}">Date</label>
+        <div class="row">
+          <button class="prev" title="Previous time step" aria-label="Previous time step">&#9664;</button>
+          <input class="date" id="date-${key}" type="date">
+          <button class="next" title="Next time step" aria-label="Next time step">&#9654;</button>
+        </div>
+      </div>
+      <label>Colours<select class="colormap">${COLORMAPS.map((c) => `<option>${c}</option>`).join("")}</select></label>
+      <div>
+        <label for="vmin-${key}">Colour range</label>
+        <div class="row">
+          <input class="vmin" id="vmin-${key}" type="number" step="any" aria-label="Minimum">
+          <input class="vmax" type="number" step="any" aria-label="Maximum">
+        </div>
+        <label class="check" style="margin-top:6px"><input class="auto" type="checkbox" checked> Fit to the field shown</label>
+      </div>
+      <div class="legend">
+        <img class="ramp" alt="">
+        <div class="ends"><span class="lmin"></span><span class="lunits"></span><span class="lmax"></span></div>
+      </div>
+      <label>Opacity<input class="opacity" type="range" min="0" max="1" step="0.05" value="0.85"></label>
+      ${extra || ""}
+      <div class="status"></div>
+    </div>`;
+  const el = (cls) => root.querySelector("." + cls);
+  const source = new ol.source.ImageWMS({ url: "/api/render", params: {}, ratio: 1, hidpi: false });   // drawn in the view's projection, sent as CRS
+  const image = new ol.layer.Image({ source, opacity: 0.85, visible: false });
+  const panel = { key, title, root, layers, layer: null, source, image, request: 0 };
 
-// Static rasters: planning products from the catalog and ITS_LIVE speeds read from AWS.
-const isPlanning = (layer) => layer.dataset === "s4f_planning" || layer.dataset === "its_live";
+  const groups = {};
+  for (const layer of layers) (groups[group(layer)] ||= []).push(layer);
+  const options = (list) => list.map((l) => `<option value="${l.id}">${name(l)}</option>`).join("");
+  const names = Object.keys(groups);
+  el("layer").innerHTML = names.length === 1 ? options(groups[names[0]])
+    : names.map((g) => `<optgroup label="${g}">${options(groups[g])}</optgroup>`).join("");
 
-function selection() {
-  const layer = state.layer;
-  if (isPlanning(layer)) {
-    return { dataset: layer.dataset, region: layer.region, product: layer.product, variable: layer.variable };
-  }
-  const params = { frequency: state.layer.frequency, variable: state.layer.variable };
-  const date = selectedDate();
-  if (date) params.date = date;
-  if (state.layer.levels.length) params.level = $("level").value;
-  return params;
-}
+  const status = (text, isError = false) => {
+    el("status").textContent = text;
+    el("status").classList.toggle("error", isError);
+  };
+  panel.isOn = () => el("on").checked;
 
-function onLayerChange() {
-  state.layer = state.layers.find((l) => l.id === $("layer").value);
-  const layer = state.layer;
-  $("levelBox").style.display = layer.levels.length ? "" : "none";
-  const keep = $("level").value;
-  $("level").innerHTML = layer.levels.map((p) => `<option>${p}</option>`).join("");
-  if (layer.levels.map(String).includes(keep)) $("level").value = keep;
-  $("dateBox").style.display = layer.frequency === "static" ? "none" : "";
-  const monthly = layer.frequency === "monthly";
-  const previous = $("date").value;
-  $("date").type = monthly ? "month" : "date";
-  if (layer.frequency !== "static") {
-    const year = previous ? Number(previous.slice(0, 4)) : null;
-    if (previous && layer.years.includes(year)) {
-      $("date").value = monthly ? previous.slice(0, 7) : (previous.length === 7 ? previous + "-15" : previous);
+  // The date sent to the server: the day itself, or the first of the month for monthly fields.
+  const selectedDate = () => {
+    const value = el("date").value;
+    if (!value || panel.layer.frequency === "static") return null;
+    return panel.layer.frequency === "monthly" ? value + "-01" : value;
+  };
+
+  // What to ask the server for: a CARRA2 field by frequency, variable, date and level; a
+  // planning raster by region and product; ITS_LIVE by variable alone; the surface elevation
+  // and the basal topography by the region shown, the latter also by ice-thickness product.
+  panel.selection = () => {
+    const layer = panel.layer;
+    if (layer.dataset === "its_live") return { dataset: layer.dataset, variable: layer.variable };
+    if (["surface", "bed", "surface_clipped"].includes(layer.dataset)) {
+      // The raster of the region shown; all of them on the whole-domain map.
+      // The region is always sent, empty for all: the map layer keeps a parameter that is left out.
+      const rgi = REGIONS[$("region").value].rgi;
+      const region = rgi ? Object.keys(layer.regions).find((key) => key.endsWith("_" + rgi)) || "RGI " + rgi : "";
+      const params = { dataset: layer.dataset, variable: layer.variable, region };
+      if (layer.dataset === "bed") params.product = el("product").value;   // the bed depends on the ice thickness
+      return params;
+    }
+    if (layer.dataset === "s4f_planning") {
+      return { dataset: layer.dataset, region: layer.region, product: layer.product, variable: layer.variable };
+    }
+    const params = { frequency: layer.frequency, variable: layer.variable };
+    const date = selectedDate();
+    if (date) params.date = date;
+    if (layer.levels.length) params.level = el("level").value;
+    return params;
+  };
+
+  panel.onLayerChange = () => {
+    panel.layer = layers.find((l) => l.id === el("layer").value);
+    const layer = panel.layer;
+    el("levelBox").style.display = layer.levels.length ? "" : "none";
+    const keep = el("level").value;
+    el("level").innerHTML = layer.levels.map((p) => `<option>${p}</option>`).join("");
+    if (layer.levels.map(String).includes(keep)) el("level").value = keep;
+    el("dateBox").style.display = layer.frequency === "static" ? "none" : "";
+    const monthly = layer.frequency === "monthly";
+    const previous = el("date").value;
+    el("date").type = monthly ? "month" : "date";
+    if (layer.frequency !== "static") {
+      const year = previous ? Number(previous.slice(0, 4)) : null;
+      if (previous && layer.years.includes(year)) {
+        el("date").value = monthly ? previous.slice(0, 7) : (previous.length === 7 ? previous + "-15" : previous);
+      } else {
+        const last = layer.years[layer.years.length - 1];
+        el("date").value = monthly ? `${last}-07` : `${last}-07-15`;
+      }
+    }
+    el("colormap").value = layer.colormap;
+    // Some layers come with a colour range (ice speed); the rest are fitted to the view.
+    el("auto").checked = !layer.range;
+    if (layer.range) [el("vmin").value, el("vmax").value] = layer.range;
+    // A planning raster covers one region: go to the regional view nearest to it.
+    if (layer.center && panel.isOn()) {
+      const [lon, lat] = layer.center.map((d) => d * Math.PI / 180);
+      const apart = (k) => {   // angle between the raster's centre and the middle of a region's box
+        const box = REGIONS[k].box.map((d) => d * Math.PI / 180);
+        const lon2 = (box[0] + box[2]) / 2, lat2 = (box[1] + box[3]) / 2;
+        return Math.acos(Math.sin(lat) * Math.sin(lat2) + Math.cos(lat) * Math.cos(lat2) * Math.cos(lon - lon2));
+      };
+      const regional = Object.keys(REGIONS).filter((k) => REGIONS[k].box);
+      const home = regional.reduce((best, k) => (apart(k) < apart(best) ? k : best));
+      if (home !== $("region").value) {
+        $("region").value = home;
+        showRegion();
+        panels.forEach((other) => { if (other !== panel) other.refresh(); });
+      }
+    }
+    panel.refresh();
+  };
+
+  const step = (direction) => {
+    const value = el("date").value;
+    if (!value) return;
+    if (panel.layer.frequency === "monthly") {
+      const d = new Date(Date.UTC(Number(value.slice(0, 4)), Number(value.slice(5, 7)) - 1 + direction, 1));
+      el("date").value = d.toISOString().slice(0, 7);
     } else {
-      const last = layer.years[layer.years.length - 1];
-      $("date").value = monthly ? `${last}-07` : `${last}-07-15`;
+      const d = new Date(value + "T00:00:00Z");
+      d.setUTCDate(d.getUTCDate() + direction);
+      el("date").value = d.toISOString().slice(0, 10);
     }
-  }
-  $("colormap").value = layer.colormap;
-  // Some layers come with a colour range (ice speed); the rest are fitted to the view.
-  $("auto").checked = !layer.range;
-  if (layer.range) [$("vmin").value, $("vmax").value] = layer.range;
-  // A planning raster covers one region: go to the regional view nearest to it.
-  if (isPlanning(layer)) {
-    const [lon, lat] = layer.center.map((d) => d * Math.PI / 180);
-    const apart = (key) => {   // angle between the raster's centre and the middle of a region's box
-      const box = REGIONS[key].box.map((d) => d * Math.PI / 180);
-      const lon2 = (box[0] + box[2]) / 2, lat2 = (box[1] + box[3]) / 2;
-      return Math.acos(Math.sin(lat) * Math.sin(lat2) + Math.cos(lat) * Math.cos(lat2) * Math.cos(lon - lon2));
-    };
-    const regional = Object.keys(REGIONS).filter((key) => REGIONS[key].box);
-    const home = regional.reduce((best, key) => (apart(key) < apart(best) ? key : best));
-    if (home !== $("region").value) {
-      $("region").value = home;
-      showRegion();
+    panel.refresh();
+  };
+
+  panel.refresh = async () => {
+    root.classList.toggle("on", panel.isOn());
+    if (panel.onSwitch) panel.onSwitch();
+    if (!panel.isOn()) { image.setVisible(false); build3d(); return; }
+    const mine = ++panel.request;
+    const params = panel.selection();
+    status("Reading the field… a first look at an area and period can take a while.");
+    let info;
+    try {
+      const bbox = map.getView().calculateExtent(map.getSize()).join(",");
+      const response = await fetch("/api/field?" + new URLSearchParams({ ...params, bbox, crs: viewCrs() }));
+      info = await response.json();
+      if (!response.ok) throw new Error(info.error || response.statusText);
+    } catch (error) {
+      if (mine !== panel.request) return;
+      image.setVisible(false);
+      status(error.message, true);
+      return;
     }
-  }
-  refresh();
+    if (mine !== panel.request) return;  // a newer selection has taken over
+    if (el("auto").checked) {
+      el("vmin").value = Number(info.vmin.toPrecision(4));
+      el("vmax").value = Number(info.vmax.toPrecision(4));
+    }
+    const colormap = el("colormap").value;
+    el("ramp").src = "/api/colorbar?colormap=" + encodeURIComponent(colormap);
+    el("lmin").textContent = fmt(Number(el("vmin").value));
+    el("lmax").textContent = fmt(Number(el("vmax").value));
+    el("lunits").textContent = info.units || "";
+    source.updateParams({ ...params, vmin: el("vmin").value, vmax: el("vmax").value, colormap });
+    image.setVisible(true);
+    build3d();
+    const layer = panel.layer;
+    const what = info.time ? info.time.replace("T", " ").slice(0, 16) + " UTC"
+      : layer.dataset === "s4f_planning" ? `${layer.region}, ${layer.product}`
+      : layer.dataset === "its_live" ? `${Object.values(layer.regions).join(", ")} (${layer.product})`
+      : ["surface", "surface_clipped"].includes(layer.dataset) ? (params.region || Object.keys(layer.regions).join(", "))
+      : layer.dataset === "bed" ? `${params.region || Object.keys(layer.regions).join(", ")}, ${params.product}`
+      : "static field";
+    status(`${layer.long_name}${params.level ? " at " + params.level + " hPa" : ""}: ${what}`);
+  };
+
+  // What to ask for at a clicked point: the layer's one value, or its series around the date shown.
+  panel.pointQuery = () => {
+    const layer = panel.layer;
+    const params = panel.selection();
+    delete params.date;
+    if (layer.frequency === "static") {
+      params.start = params.end = "2000-01-01";   // a static field has one value, whatever the date
+    } else {
+      const year = el("date").value.slice(0, 4);
+      // A year of daily values, or everything there is of a monthly field.
+      params.start = layer.frequency === "daily" ? `${year}-01-01` : layer.time_start.slice(0, 10);
+      params.end = layer.frequency === "daily" ? `${year}-12-31` : layer.time_end.slice(0, 10);
+    }
+    return params;
+  };
+
+  source.on("imageloaderror", () => status("The map image could not be drawn.", true));
+  el("on").checked = Boolean(on);
+  el("on").onchange = () => { panel.onLayerChange(); if (state.clicked) loadPoint(); };
+  el("layer").onchange = () => { panel.onLayerChange(); if (state.clicked) loadPoint(); };
+  el("level").onchange = () => { panel.refresh(); if (state.clicked) loadPoint(); };
+  el("date").onchange = () => { panel.refresh(); if (state.clicked) loadPoint(); };
+  el("colormap").onchange = panel.refresh;
+  el("prev").onclick = () => step(-1);
+  el("next").onclick = () => step(1);
+  el("auto").onchange = panel.refresh;
+  for (const cls of ["vmin", "vmax"]) el(cls).onchange = () => { el("auto").checked = false; panel.refresh(); };
+  el("opacity").oninput = () => { image.setOpacity(Number(el("opacity").value)); fade3d(panel); };
+  panel.opacity = () => Number(el("opacity").value);
+  $("panels").appendChild(root);
+  if (wire) wire(panel, el);
+  return panel;
 }
 
-function step(direction) {
-  const value = $("date").value;
-  if (!value) return;
-  if (state.layer.frequency === "monthly") {
-    const d = new Date(Date.UTC(Number(value.slice(0, 4)), Number(value.slice(5, 7)) - 1 + direction, 1));
-    $("date").value = d.toISOString().slice(0, 7);
-  } else {
-    const d = new Date(value + "T00:00:00Z");
-    d.setUTCDate(d.getUTCDate() + direction);
-    $("date").value = d.toISOString().slice(0, 10);
+// Flow of the ice, drawn over the map from ITS_LIVE's velocity: still flow lines, and
+// particles carried along by the ice. The scheme is that of pism-terra's 3-D renderer:
+// particles are seeded at random on moving ice, moved a step along the velocity each frame,
+// drawn with a trail that fades toward its tail, and seeded anew when they grow old, leave
+// the ice or reach ice that hardly moves. The real motion is far too slow to see, so a step
+// is a fraction of a grid cell, longer on fast ice.
+const flow = { lines: false, animate: false, field: null, request: 0, particles: [], paths: [], timer: null };
+const FLOW = {
+  cells: 256,       // cells across the view in the velocity field asked for
+  minSpeed: 5,      // m/yr: slower ice carries no line or particle
+  particles: 2500,  // at most
+  life: [40, 110],  // frames a particle lives
+  trail: 16,        // points of trail behind a particle
+  step: 0.6,        // cells the fastest ice moves per frame
+  spacing: 3,       // cells between flow lines
+  reach: 60,        // steps a flow line is followed each way
+};
+
+function decodeFloats(text) {
+  const raw = atob(text);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return new Float32Array(bytes.buffer);
+}
+
+async function loadFlow() {
+  if (!map) return;
+  if (!flow.lines && !flow.animate) { flow.field = null; stopFlow(); drawFlow(); return; }
+  const mine = ++flow.request;
+  const view = map.getView();
+  const extent = view.calculateExtent(map.getSize());
+  const height = Math.max(8, Math.round(FLOW.cells * (extent[3] - extent[1]) / (extent[2] - extent[0])));
+  let field;
+  try {
+    const query = new URLSearchParams({ bbox: extent.join(","), crs: viewCrs(), width: FLOW.cells, height });
+    const response = await fetch("/api/flow?" + query);
+    field = await response.json();
+    if (!response.ok) throw new Error(field.error || response.statusText);
+  } catch (error) {
+    if (mine === flow.request) setStatus(`Flow: ${error.message}`, true);
+    return;
   }
-  refresh();
+  if (mine !== flow.request || view !== map.getView()) return;   // the view has moved on meanwhile
+  field.u = decodeFloats(field.u);
+  field.v = decodeFloats(field.v);
+  field.view = view;
+  field.dx = (field.bbox[2] - field.bbox[0]) / field.width;
+  field.dy = (field.bbox[3] - field.bbox[1]) / field.height;
+  field.moving = [];   // cells where the ice moves, to seed on
+  for (let i = 0; i < field.u.length; i++) {
+    if (Math.hypot(field.u[i], field.v[i]) >= FLOW.minSpeed) field.moving.push(i);
+  }
+  flow.field = field;
+  flow.paths = flow.lines ? flowLines(field) : [];
+  flow.particles = [];
+  if (flow.animate && field.moving.length) {
+    const count = Math.min(FLOW.particles, Math.round(field.moving.length / 2));
+    for (let i = 0; i < count; i++) flow.particles.push(seedParticle(field, true));
+  }
+  if (flow.animate) startFlow(); else { stopFlow(); drawFlow(); }
+}
+
+// The velocity at a point of the map, or null off the field or where the ice does not move.
+function flowAt(field, x, y) {
+  const i = Math.floor((x - field.bbox[0]) / field.dx), j = Math.floor((field.bbox[3] - y) / field.dy);
+  if (i < 0 || j < 0 || i >= field.width || j >= field.height) return null;
+  const u = field.u[j * field.width + i], v = field.v[j * field.width + i];
+  const speed = Math.hypot(u, v);
+  return speed >= FLOW.minSpeed ? [u, v, speed] : null;   // NaN fails the comparison too
+}
+
+function seedParticle(field, anyAge) {
+  const cell = field.moving[Math.floor(Math.random() * field.moving.length)];
+  const x = field.bbox[0] + (cell % field.width + Math.random()) * field.dx;
+  const y = field.bbox[3] - (Math.floor(cell / field.width) + Math.random()) * field.dy;
+  const life = FLOW.life[0] + Math.random() * (FLOW.life[1] - FLOW.life[0]);
+  // Ages are spread at the start so the particles do not all come back at once.
+  return { trail: [[x, y]], age: anyAge ? Math.random() * life : 0, life };
+}
+
+function moveParticles() {
+  const field = flow.field;
+  for (let n = 0; n < flow.particles.length; n++) {
+    const particle = flow.particles[n];
+    const [x, y] = particle.trail[particle.trail.length - 1];
+    const here = flowAt(field, x, y);
+    if (!here || ++particle.age > particle.life) { flow.particles[n] = seedParticle(field, false); continue; }
+    // Square root of the speed: slow ice still moves visibly, fast ice does not outrun its trail.
+    const length = FLOW.step * field.dx * Math.sqrt(Math.min(1, here[2] / (field.fast || 1))) / here[2];
+    particle.trail.push([x + here[0] * length, y + here[1] * length]);
+    if (particle.trail.length > FLOW.trail) particle.trail.shift();
+  }
+}
+
+// Follow the flow both ways from seeds spread over the field, keeping the lines apart: a
+// line stops where it enters a cell another line already runs through.
+function flowLines(field) {
+  const taken = new Uint8Array(field.width * field.height);
+  const cellOf = (x, y) => Math.floor((field.bbox[3] - y) / field.dy) * field.width + Math.floor((x - field.bbox[0]) / field.dx);
+  const paths = [];
+  const half = 0.5 * field.dx;
+  for (let j = 1; j < field.height; j += FLOW.spacing) {
+    for (let i = 1; i < field.width; i += FLOW.spacing) {
+      const x0 = field.bbox[0] + (i + 0.5) * field.dx, y0 = field.bbox[3] - (j + 0.5) * field.dy;
+      if (!flowAt(field, x0, y0) || taken[cellOf(x0, y0)]) continue;
+      const mine = new Set([cellOf(x0, y0)]);
+      const follow = (sign) => {
+        const points = [];
+        let x = x0, y = y0;
+        for (let n = 0; n < FLOW.reach; n++) {
+          const here = flowAt(field, x, y);
+          if (!here) break;
+          x += sign * half * here[0] / here[2];
+          y += sign * half * here[1] / here[2];
+          const cell = cellOf(x, y);
+          if (taken[cell] && !mine.has(cell)) break;
+          mine.add(cell);
+          points.push([x, y]);
+        }
+        return points;
+      };
+      const path = [...follow(-1).reverse(), [x0, y0], ...follow(1)];
+      if (path.length < 4) continue;
+      for (const cell of mine) taken[cell] = 1;
+      paths.push(path);
+    }
+  }
+  return paths;
+}
+
+function drawFlow() {
+  const canvas = $("flow");
+  const [width, height] = map.getSize() || [0, 0];
+  const ratio = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+  }
+  const context = canvas.getContext("2d");
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  context.clearRect(0, 0, width, height);
+  const field = flow.field;
+  if (!field || field.view !== map.getView()) return;
+  // Map coordinates to pixels is one affine map, also while the view is turned or being dragged.
+  const [x0, y0] = field.bbox, unit = field.dx;
+  const origin = map.getPixelFromCoordinate([x0, y0]);
+  const along = map.getPixelFromCoordinate([x0 + unit, y0]), up = map.getPixelFromCoordinate([x0, y0 + unit]);
+  if (!origin || !along || !up) return;
+  const ax = (along[0] - origin[0]) / unit, ay = (along[1] - origin[1]) / unit;
+  const bx = (up[0] - origin[0]) / unit, by = (up[1] - origin[1]) / unit;
+  const px = (p) => origin[0] + (p[0] - x0) * ax + (p[1] - y0) * bx;
+  const py = (p) => origin[1] + (p[0] - x0) * ay + (p[1] - y0) * by;
+  context.lineCap = "round";
+  context.lineJoin = "round";
+  if (flow.paths.length) {
+    const trace = () => {
+      context.beginPath();
+      for (const path of flow.paths) {
+        context.moveTo(px(path[0]), py(path[0]));
+        for (let k = 1; k < path.length; k++) context.lineTo(px(path[k]), py(path[k]));
+      }
+      context.stroke();
+    };
+    // A dark edge under a light line, so it reads on any colour beneath.
+    context.strokeStyle = "rgba(0, 0, 0, 0.35)"; context.lineWidth = 2.2; trace();
+    context.strokeStyle = "rgba(255, 255, 255, 0.8)"; context.lineWidth = 0.9; trace();
+  }
+  if (flow.particles.length) {
+    context.lineWidth = 1.6;
+    // One stroke per place along the trail, so the tail can be fainter than the head.
+    for (let k = 1; k < FLOW.trail; k++) {
+      context.strokeStyle = `rgba(255, 255, 255, ${(k / FLOW.trail).toFixed(2)})`;
+      context.beginPath();
+      for (const particle of flow.particles) {
+        const trail = particle.trail, at = trail.length - FLOW.trail + k;
+        if (at < 1) continue;
+        context.moveTo(px(trail[at - 1]), py(trail[at - 1]));
+        context.lineTo(px(trail[at]), py(trail[at]));
+      }
+      context.stroke();
+    }
+  }
+}
+
+function startFlow() {
+  if (flow.timer) return;
+  let last = 0;
+  const frame = (now) => {
+    flow.timer = requestAnimationFrame(frame);
+    if (now - last < 33) return;   // about thirty frames a second
+    last = now;
+    if (flow.field && flow.field.view === map.getView()) moveParticles();
+    drawFlow();
+  };
+  flow.timer = requestAnimationFrame(frame);
+}
+
+function stopFlow() {
+  if (flow.timer) cancelAnimationFrame(flow.timer);
+  flow.timer = null;
+  flow.particles = [];
 }
 
 // Turn the map so the region's central meridian points up, and fit the region.
@@ -257,88 +616,268 @@ function showRegion() {
   outlineLayers.forEach((entry) => entry.load());
 }
 
-let request = 0;
-async function refresh() {
-  const mine = ++request;
-  const params = selection();
-  setStatus("Reading the field… a first look at an area and period can take a while.");
-  let info;
-  try {
-    const bbox = map.getView().calculateExtent(map.getSize()).join(",");
-    const response = await fetch("/api/field?" + new URLSearchParams({ ...params, bbox, crs: viewCrs() }));
-    info = await response.json();
-    if (!response.ok) throw new Error(info.error || response.statusText);
-  } catch (error) {
-    if (mine !== request) return;
-    dataLayer.setVisible(false);
-    setStatus(error.message, true);
-    return;
-  }
-  if (mine !== request) return;  // a newer selection has taken over
-  if ($("auto").checked) {
-    $("vmin").value = Number(info.vmin.toPrecision(4));
-    $("vmax").value = Number(info.vmax.toPrecision(4));
-  }
-  const colormap = $("colormap").value;
-  $("ramp").src = "/api/colorbar?colormap=" + encodeURIComponent(colormap);
-  $("lmin").textContent = fmt(Number($("vmin").value));
-  $("lmax").textContent = fmt(Number($("vmax").value));
-  $("lunits").textContent = info.units || "";
-  dataSource.updateParams({ ...params, vmin: $("vmin").value, vmax: $("vmax").value, colormap });
-  dataLayer.setVisible($("showData").checked);
-  const shown = info.time ? info.time.replace("T", " ").slice(0, 16) + " UTC" : "static field";
-  const what = isPlanning(state.layer) ? `${state.layer.region}, ${state.layer.product}` : shown;
-  setStatus(`${state.layer.long_name}${params.level ? " at " + params.level + " hPa" : ""}: ${what}`);
-  if (state.clicked) loadSeries();
+// The 3D view: the area on the map as terrain that can be turned and tilted. The basal
+// topography is drawn first, the surface elevation on top of it, and every other layer shown
+// is laid over the surface. Each is a grid of heights from /api/heights wearing the same image
+// the map shows (/api/render), so colours, ranges and opacities are those of the Layers list.
+const SCENE = {
+  cells: 384,          // heights along the longer side of the view
+  pixels: 1536,        // pixels of a layer's image along the longer side
+  width: 1000,         // the view's width in scene units
+  exaggeration: 5,     // vertical exaggeration the view starts with
+  tilt: 50,            // degrees the camera starts above the horizon
+  hillshade: 1,        // vertical exaggeration of the shaded relief baked into the height layers' images
+};
+const scene3d = { on: false, three: null, renderer: null, scene: null, camera: null, controls: null,
+  meshes: {}, request: 0, timer: null, box: "", pending: false };
+
+function set3dStatus(text, isError = false) {
+  $("viewStatus").textContent = text;
+  $("viewStatus").classList.toggle("error", isError);
 }
 
-async function loadSeries() {
-  const layer = state.layer;
-  const params = selection();
-  delete params.date;
-  if (layer.frequency === "static") {
-    params.start = params.end = "2000-01-01";   // a static field has one value, whatever the date
-  } else {
-    const year = $("date").value.slice(0, 4);
-    // A year of daily values, or everything there is of a monthly field.
-    params.start = layer.frequency === "daily" ? `${year}-01-01` : layer.time_start.slice(0, 10);
-    params.end = layer.frequency === "daily" ? `${year}-12-31` : layer.time_end.slice(0, 10);
+async function init3d() {
+  if (scene3d.renderer) return;
+  const [THREE, addons] = await Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]);
+  const renderer = new THREE.WebGLRenderer({ antialias: true });   // throws where there is no WebGL
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setClearColor(new THREE.Color(getComputedStyle(document.documentElement).getPropertyValue("--map").trim()));
+  $("scene").appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  // The fine relief is baked into the height layers' images (hillshade); the lights here only
+  // model the large landforms, so plenty of ambient light keeps slopes away from the sun readable.
+  scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+  const sun = new THREE.DirectionalLight(0xffffff, 2.0);   // from the north-west, as the baked-in hillshade
+  sun.position.set(-1, 1.2, -1);
+  scene.add(sun);
+  const camera = new THREE.PerspectiveCamera(35, 1, 1, 20 * SCENE.width);
+  const controls = new addons.OrbitControls(camera, renderer.domElement);
+  controls.maxPolarAngle = Math.PI / 2;   // not from below
+  controls.addEventListener("change", draw3d);
+  Object.assign(scene3d, { three: THREE, renderer, scene, camera, controls });
+  new ResizeObserver(size3d).observe($("scene"));
+}
+
+function size3d() {
+  if (!scene3d.renderer || !scene3d.on) return;
+  const { clientWidth: width, clientHeight: height } = $("scene");
+  if (!width || !height) return;
+  scene3d.renderer.setSize(width, height, false);
+  scene3d.camera.aspect = width / height;
+  scene3d.camera.updateProjectionMatrix();
+  draw3d();
+}
+
+// Draw once per frame however many things changed.
+function draw3d() {
+  if (!scene3d.on || scene3d.pending) return;
+  scene3d.pending = true;
+  requestAnimationFrame(() => {
+    scene3d.pending = false;
+    if (scene3d.on) scene3d.renderer.render(scene3d.scene, scene3d.camera);
+  });
+}
+
+// Put the camera where the map looks from: south of the area as the map is turned, looking
+// down at it; or straight above it, the same way up as the map.
+function look3d(fromAbove) {
+  if (!scene3d.on || !scene3d.camera) return;
+  const turn = map.getView().getRotation();   // the map's "up" is (-sin, cos) of this in its projection
+  const tilt = (fromAbove ? 89.9 : SCENE.tilt) * Math.PI / 180;
+  const distance = 1.9 * SCENE.width;
+  scene3d.controls.target.set(0, 0, 0);
+  scene3d.camera.position.set(
+    Math.sin(turn) * distance * Math.cos(tilt), distance * Math.sin(tilt), Math.cos(turn) * distance * Math.cos(tilt));
+  scene3d.controls.update();
+  draw3d();
+}
+
+function exaggerate() {
+  $("exagValue").textContent = $("exag").value;
+  for (const mesh of Object.values(scene3d.meshes)) mesh.scale.y = Number($("exag").value);
+  draw3d();
+}
+
+// The bed and the surface are the ground and always drawn opaque; the layers over them can be faded.
+const isGround = (panel) => panel.key === "bed" || panel.key === "surface";
+
+function fade3d(panel) {
+  const mesh = scene3d.meshes[panel.key];
+  if (mesh && !isGround(panel)) { mesh.material.opacity = panel.opacity(); draw3d(); }
+}
+
+function clear3d() {
+  for (const mesh of Object.values(scene3d.meshes)) {
+    scene3d.scene.remove(mesh);
+    mesh.geometry.dispose();
+    if (mesh.material.map) mesh.material.map.dispose();
+    mesh.material.dispose();
   }
-  [params.x, params.y] = state.clicked;
-  params.crs = viewCrs();
+  scene3d.meshes = {};
+}
+
+// Build the terrain again, shortly after the last change: several layers usually change together.
+function build3d() {
+  if (!scene3d.on) return;
+  clearTimeout(scene3d.timer);
+  scene3d.timer = setTimeout(rebuild3d, 150);
+}
+
+async function rebuild3d() {
+  if (!scene3d.on) return;
+  const mine = ++scene3d.request;
+  const THREE = scene3d.three;
+  const box = map.getView().calculateExtent(map.getSize());
+  const crs = viewCrs();
+  const aspect = (box[3] - box[1]) / (box[2] - box[0]);
+  const across = (longest) => aspect <= 1 ? [longest, Math.max(2, Math.round(longest * aspect))]
+    : [Math.max(2, Math.round(longest / aspect)), longest];
+  const [columns, rows] = across(SCENE.cells);
+  const [pixelsX, pixelsY] = across(SCENE.pixels);
+  const where = { bbox: box.join(","), crs };
+
+  // The heights of a layer over the view; null where it has none to give.
+  const heights = async (panel) => {
+    if (!panel) return null;
+    try {
+      const query = new URLSearchParams({ ...panel.selection(), ...where, width: columns, height: rows });
+      const response = await fetch("/api/heights?" + query);
+      return response.ok ? decodeFloats((await response.json()).values) : null;
+    } catch (error) {
+      return null;
+    }
+  };
+  const byKey = (key) => panels.find((panel) => panel.key === key);
+  const shown = panels.filter((panel) => panel.isOn() && panel.image.getVisible());
+  set3dStatus("Reading the terrain…");
+  const [surface, bed] = await Promise.all([heights(byKey("surface")), heights(byKey("bed"))]);
+  if (mine !== scene3d.request || !scene3d.on) return;
+
+  const perMetre = SCENE.width / (box[2] - box[0]);
+  const terrain = (grid) => {
+    const geometry = new THREE.PlaneGeometry(SCENE.width, SCENE.width * aspect, columns - 1, rows - 1);
+    geometry.rotateX(-Math.PI / 2);   // flat on the ground: x east, -z north, y up
+    if (grid) {
+      const position = geometry.attributes.position;
+      for (let i = 0; i < position.count; i++) position.setY(i, isFinite(grid[i]) ? grid[i] * perMetre : 0);
+      geometry.computeVertexNormals();
+    }
+    return geometry;
+  };
+  clear3d();
+  let loading = 0;
+  const loader = new THREE.TextureLoader();
+  // The bed first, then the surface, then whatever else is shown, laid over the surface.
+  const order = (panel) => (panel.key === "bed" ? 0 : panel.key === "surface" ? 1 : 2 + panels.indexOf(panel));
+  for (const panel of [...shown].sort((a, b) => order(a) - order(b))) {
+    // Height layers come shaded, pixel by pixel: much finer relief than the mesh's own lighting.
+    const query = new URLSearchParams({ ...panel.source.getParams(), ...where, width: pixelsX, height: pixelsY,
+      hillshade: SCENE.hillshade });
+    loading++;
+    const texture = loader.load("/api/render?" + query, () => {
+      if (--loading === 0 && mine === scene3d.request) {
+        set3dStatus(surface || bed ? "" : "No terrain here: the layers are drawn flat.");
+      }
+      draw3d();
+    }, undefined, () => { if (mine === scene3d.request) set3dStatus(`${panel.title} could not be drawn.`, true); });
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = scene3d.renderer.capabilities.getMaxAnisotropy();   // sharp where the view is oblique
+    const ground = isGround(panel);
+    const material = new THREE.MeshLambertMaterial({
+      map: texture, transparent: !ground, opacity: ground ? 1 : panel.opacity(), alphaTest: 0.02,
+      side: THREE.DoubleSide,
+      // Layers laid over the surface share its heights: lift each a little toward the camera.
+      polygonOffset: order(panel) > 1, polygonOffsetFactor: -2 * order(panel), polygonOffsetUnits: -2 * order(panel),
+    });
+    const mesh = new THREE.Mesh(terrain(panel.key === "bed" ? bed : surface), material);
+    mesh.renderOrder = order(panel);
+    mesh.scale.y = Number($("exag").value);
+    scene3d.scene.add(mesh);
+    scene3d.meshes[panel.key] = mesh;
+  }
+  if (!shown.length) set3dStatus("Switch a layer on to see it here.");
+  // A new area is looked at afresh; a change of layers keeps the camera where it is.
+  if (scene3d.box !== where.bbox + crs) { scene3d.box = where.bbox + crs; look3d(false); }
+  draw3d();
+}
+
+async function show3d(on) {
+  if (on) {
+    try {
+      set3dStatus("Loading the 3D view…");
+      await init3d();
+    } catch (error) {
+      $("view3d").checked = false;
+      set3dStatus("The 3D view needs WebGL, and a network connection to fetch three.js; it could not be started here.", true);
+      return;
+    }
+  }
+  scene3d.on = on;
+  $("scene").style.display = on ? "block" : "none";
+  $("flow").style.display = on ? "none" : "";
+  $("viewOptions").classList.toggle("on", on);
+  if (!on) { set3dStatus(""); scene3d.box = ""; return; }
+  size3d();
+  rebuild3d();
+}
+
+// Read every layer shown at the clicked point: static layers state their value, a layer with
+// a time axis (CARRA2) is plotted.
+let pointRequest = 0;
+async function loadPoint() {
+  const mine = ++pointRequest;
+  const shown = panels.filter((panel) => panel.isOn());
   $("chart").style.display = "block";
-  $("ctitle").textContent = "Reading…";
-  $("cwhere").textContent = "";
+  $("cwhere").textContent = "Reading…";
+  $("values").innerHTML = "";
+  $("ctitle").textContent = "";
   $("readout").textContent = "";
   $("plot").innerHTML = "";
-  try {
-    const response = await fetch("/api/point?" + new URLSearchParams(params));
-    const series = await response.json();
-    if (!response.ok) throw new Error(series.error || response.statusText);
-    if (layer.frequency === "static") drawValue(series, layer); else drawSeries(series, layer, params);
-  } catch (error) {
-    $("ctitle").textContent = error.message;
+  $("plot").style.display = "none";
+  if (!shown.length) { $("cwhere").textContent = "No layer is switched on."; return; }
+  const [x, y] = state.clicked;
+  const answers = await Promise.all(shown.map(async (panel) => {
+    const params = { ...panel.pointQuery(), x, y, crs: viewCrs() };
+    try {
+      const response = await fetch("/api/point?" + new URLSearchParams(params));
+      const series = await response.json();
+      if (!response.ok) throw new Error(series.error || response.statusText);
+      return { panel, params, series };
+    } catch (error) {
+      return { panel, params, error };
+    }
+  }));
+  if (mine !== pointRequest) return;   // a newer click has taken over
+  const place = answers.find((a) => a.series && a.series.latitude !== null && a.series.latitude !== undefined);
+  if (place) {
+    const lon = place.series.longitude > 180 ? place.series.longitude - 360 : place.series.longitude;
+    $("cwhere").textContent = `${place.series.latitude.toFixed(3)}°N, ${lon.toFixed(3)}°E`;
+  } else {
+    $("cwhere").textContent = "";
+  }
+  for (const { panel, params, series, error } of answers) {
+    const layer = panel.layer;
+    if (error) { addValue(`${panel.title}: ${error.message}`); continue; }
+    if (layer.frequency === "static") {
+      const value = series.values[0];
+      const units = series.units || layer.units || "";
+      addValue(`${layer.long_name}: ` + (value === null || value === undefined ? "no value here" : `${fmt(value)} ${units}`));
+    } else {
+      drawSeries(series, layer, params);
+    }
   }
 }
 
-// A static field has one value at a point: it is stated, not plotted.
-function drawValue(series, layer) {
-  const value = series.values[0];
-  const units = series.units || layer.units || "";
-  $("ctitle").textContent = `${layer.long_name}: ` + (value === null || value === undefined ? "no value here" : `${fmt(value)} ${units}`);
-  const lon = series.longitude > 180 ? series.longitude - 360 : series.longitude;
-  const where = isPlanning(layer) ? ` · ${layer.region}, ${layer.product}` : "";
-  $("cwhere").textContent = `${series.latitude.toFixed(3)}°N, ${lon.toFixed(3)}°E${where}`;
-  $("plot").style.display = "none";
+function addValue(text) {
+  const row = document.createElement("div");
+  row.textContent = text;
+  $("values").appendChild(row);
 }
 
 function drawSeries(series, layer, params) {
   $("plot").style.display = "";
   const level = params.level ? ` at ${params.level} hPa` : "";
-  $("ctitle").textContent = `${layer.long_name}${level} (${series.units || ""})`;
-  const lon = series.longitude > 180 ? series.longitude - 360 : series.longitude;
-  $("cwhere").textContent = series.latitude === null ? "" :
-    `${series.latitude.toFixed(3)}°N, ${lon.toFixed(3)}°E · ${params.start} to ${params.end}`;
+  $("ctitle").textContent = `${layer.long_name}${level} (${series.units || ""}) · ${params.start} to ${params.end}`;
   const svg = $("plot"), W = 1000, H = 170, left = 60, right = 10, top = 8, bottom = 22;
   const points = series.values.map((v, i) => [new Date(series.times[i] + "Z").getTime(), v]).filter((p) => p[1] !== null);
   if (!points.length) { svg.innerHTML = `<text x="${left}" y="60">No values at this cell.</text>`; return; }
@@ -373,7 +912,6 @@ function drawSeries(series, layer, params) {
 
 async function start() {
   const catalog = await (await fetch("/api/catalog")).json();
-  state.layers = catalog.layers;
   if (!catalog.layers.length) { setStatus("The catalog holds no files yet. Run `s4f-db ingest` first.", true); return; }
 
   proj4.defs("CARRA2", catalog.proj);
@@ -384,21 +922,49 @@ async function start() {
     meridians[code] = Number((definition.match(/\+lon_0=(-?[\d.]+)/) || [0, 0])[1]);
   }
 
-  const groups = {};
-  for (const layer of catalog.layers) {
-    const group = layer.dataset === "its_live" ? "ITS_LIVE (read from AWS)"
-      : isPlanning(layer) ? `planning: ${layer.region}, ${layer.product}`
-      : `CARRA2 ${layer.frequency}, ${layer.level_type === "pressure" ? "pressure levels" : "single level"}`;
-    (groups[group] ||= []).push(layer);
-  }
-  $("layer").innerHTML = Object.entries(groups).map(([group, layers]) =>
-    `<optgroup label="${group}">` + layers.map((l) =>
-      `<option value="${l.id}">${l.long_name} (${l.variable})</option>`).join("") + "</optgroup>").join("");
+  // The Layers list, in the order the layers are stacked on the map (first at the bottom).
+  const of = (dataset) => catalog.layers.filter((layer) => layer.dataset === dataset);
+  const described = (layer) => `${layer.long_name} (${layer.variable})`;
+  const entries = [
+    { key: "carra2", title: "CARRA2", layers: of("carra2"), name: described,
+      group: (l) => `${l.frequency}, ${l.level_type === "pressure" ? "pressure levels" : "single level"}` },
+    { key: "surface", title: "Surface elevation", layers: of("surface"), name: described, group: () => "", on: true },
+    { key: "bed", title: "Basal topography", layers: of("bed"), name: described, group: () => "",
+      extra: `<label>Ice thickness<select class="product"></select></label>`,
+      wire: (panel, el) => {
+        const title = (product) => product.charAt(0).toUpperCase() + product.slice(1);
+        el("product").innerHTML = panel.layers[0].products
+          .map((product) => `<option value="${product}">${title(product)}</option>`).join("");
+        el("product").onchange = () => { panel.refresh(); if (state.clicked) loadPoint(); };
+      } },
+    { key: "glaciers", title: "Glacier surface", layers: of("surface_clipped"), name: described, group: () => "",
+      on: true },
+    { key: "planning", title: "Planning rasters", layers: of("s4f_planning"), name: described,
+      group: (l) => `${l.region}, ${l.product}` },
+    { key: "its_live", title: "Ice velocity (ITS_LIVE)", layers: of("its_live"), name: described,
+      group: () => "", on: true,
+      extra: `<label class="check"><input class="flowLines" type="checkbox"> Flow lines</label>
+              <label class="check"><input class="flowAnimate" type="checkbox"> Animate flow</label>`,
+      wire: (panel, el) => {
+        const update = () => {
+          const lines = panel.isOn() && el("flowLines").checked;
+          const animate = panel.isOn() && el("flowAnimate").checked;
+          if (lines === flow.lines && animate === flow.animate) return;   // nothing to redo
+          flow.lines = lines;
+          flow.animate = animate;
+          loadFlow();
+        };
+        el("flowLines").onchange = update;
+        el("flowAnimate").onchange = update;
+        panel.onSwitch = update;
+      } },
+  ].filter((entry) => entry.layers.length);
+  // The map opens with the surface elevation, the glaciers and the ice velocity; with none of
+  // them (no planning rasters, no network), the first layer there is.
+  if (!entries.some((entry) => entry.on)) entries[0].on = true;
+  panels = entries.map(makePanel);
 
   const base = new ol.layer.Tile({ source: new ol.source.OSM(), opacity: 0.6 });
-  dataSource = new ol.source.ImageWMS({ url: "/api/render", params: {}, ratio: 1, hidpi: false });   // drawn in the view's projection, sent as CRS
-  dataLayer = new ol.layer.Image({ source: dataSource, opacity: 0.85, visible: false });
-  dataSource.on("imageloaderror", () => setStatus("The map image could not be drawn.", true));
 
   // One layer per imported outline set, each with its own switch. The server sends the part of
   // the outlines inside the box asked for, at a detail that suits its width, so each set is
@@ -450,7 +1016,7 @@ async function start() {
 
   map = new ol.Map({
     target: "map",
-    layers: [base, dataLayer, ...outlineLayers.map((o) => o.layer).reverse(), markerLayer],
+    layers: [base, ...panels.map((panel) => panel.image), ...outlineLayers.map((o) => o.layer).reverse(), markerLayer],
     view: null,
   });
   gridExtent = catalog.extent;
@@ -461,10 +1027,11 @@ async function start() {
     if (!ol.extent.containsCoordinate(catalog.extent, ol.proj.transform(event.coordinate, viewCrs(), "CARRA2"))) return;
     state.clicked = event.coordinate;
     marker.setGeometry(new ol.geom.Point(event.coordinate));
-    loadSeries();
+    loadPoint();
   });
   // Registered on the map, not the view, so it survives a change of region.
-  map.on("moveend", () => outlineLayers.forEach((entry) => entry.load()));
+  map.on("moveend", () => { outlineLayers.forEach((entry) => entry.load()); loadFlow(); });
+  map.on("postrender", () => { if (!flow.animate) drawFlow(); });
   map.on("pointermove", (event) => {
     const mine = outlineLayers.map((o) => o.layer);
     const hit = map.forEachFeatureAtPixel(event.pixel,
@@ -473,21 +1040,20 @@ async function start() {
     map.getTargetElement().title = hit || "";
   });
 
-  $("region").onchange = () => { showRegion(); refresh(); };
-  $("layer").onchange = onLayerChange;
-  $("level").onchange = refresh;
-  $("date").onchange = refresh;
-  $("colormap").onchange = refresh;
-  $("prev").onclick = () => step(-1);
-  $("next").onclick = () => step(1);
-  $("auto").onchange = refresh;
-  for (const id of ["vmin", "vmax"]) $(id).onchange = () => { $("auto").checked = false; refresh(); };
-  $("opacity").oninput = () => dataLayer.setOpacity(Number($("opacity").value));
+  $("region").onchange = () => { showRegion(); panels.forEach((panel) => panel.refresh()); };
+  $("view3d").onchange = () => show3d($("view3d").checked);
+  $("exag").oninput = exaggerate;
+  $("topView").onclick = () => look3d(true);
+  $("resetView").onclick = () => {
+    $("exag").value = SCENE.exaggeration;
+    exaggerate();
+    look3d(false);
+  };
   $("basemap").onchange = () => base.setVisible($("basemap").checked);
-  $("showData").onchange = () => { if ($("showData").checked) refresh(); else dataLayer.setVisible(false); };
   $("cclose").onclick = () => { $("chart").style.display = "none"; state.clicked = null; marker.setGeometry(null); };
 
-  onLayerChange();
+  setStatus("");
+  panels.forEach((panel) => panel.onLayerChange());
 }
 
 start().catch((error) => setStatus(error.message, true));

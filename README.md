@@ -1,5 +1,10 @@
 # snow4flow-db
 
+[![License: GPL-3.0](https://img.shields.io/github/license/pism/snow4flow)](https://opensource.org/licenses/GPL-3.0)
+[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
+[![Checked with mypy](http://www.mypy-lang.org/static/mypy_badge.svg)](http://mypy-lang.org/)
+[![linting: pylint](https://img.shields.io/badge/linting-pylint-yellowgreen)](https://github.com/pylint-dev/pylint)
+
 A catalog of, and access layer to, Snow4Flow data sets. Data files stay where they are, exactly
 as they were delivered; a SQLite catalog records what each file holds so it can be found,
 checked for gaps and opened lazily.
@@ -108,8 +113,8 @@ each file is listed once and new downloads go to the common root.
 s4f-db serve            # then open http://127.0.0.1:8765
 ```
 
-A map of any catalogued CARRA2 variable, level and date, and of the planning rasters; click for a
-time series at a cell. Each
+A map of any catalogued CARRA2 variable, level and date, of the planning rasters and of ITS_LIVE ice
+velocity; click for a time series at a cell. Each
 region is drawn in the projection its simulations use, north-up: Alaska in EPSG:5936, Arctic Canada
 and Svalbard in EPSG:3413. The whole Arctic is drawn on CARRA2's own grid. The files are never
 reprojected: the server warps the part of the field in view into the map's projection per image.
@@ -123,12 +128,32 @@ product; picking one moves the map to its region. They are read through the file
 a whole region draws in a second or two and a close-up almost at once. Clicking a static layer
 states its value at that point. Zero ice thickness is left clear.
 
-ITS_LIVE ice speeds (120 m mosaics, v2.1) for Alaska, Arctic Canada North and Svalbard are listed
-too. They are not in the catalog: the server reads them from ITS_LIVE's bucket on AWS as needed,
-so they need a network connection and are left out when it cannot be reached. Speeds are shown only
-where ITS_LIVE's own land-ice mask has ice, in `cmg.speed` colours from 10 to 1000 m/yr to begin with.
+The surface elevation of the planning runs is a layer of its own, in `cmg.aktopo` colours from 0 to 3500 m: it shows
+the region picked under "Region", or every region on the whole-domain map. So is the basal
+topography, in `cmg.akbathtopo` colours from -2000 to 3500 m, with a choice of the ice-thickness product it was made
+with (Maffezzoli or Frank, as far as they are catalogued). "Glacier surface" is the surface inside the
+glacier outlines, drawn white over the surface elevation so that the glaciers stand out.
 
-"Data layer" switches the field off and on, leaving the base map and outlines.
+"3D view", under "View", shows the area on the map as terrain: the basal topography, the surface
+elevation on top of it, and the other layers shown laid over the surface. Drag to turn it,
+right-drag to move, scroll to zoom; the slider sets the vertical exaggeration, "Top view" looks
+straight down and "Reset view" goes back to where it started. It needs WebGL, and fetches three.js
+from a CDN the first time it is switched on.
+
+ITS_LIVE ice velocity (120 m mosaics, v2.1) for Alaska, Arctic Canada North and Svalbard is one layer:
+speed, its error, and the x and y components with their errors. It is not in the catalog: the server
+reads the mosaics from ITS_LIVE's bucket on AWS as the view reaches them, so it needs a network
+connection and is left out when the bucket cannot be reached. Values are shown only where ITS_LIVE's
+own land-ice mask has ice; the speed starts in `cmg.speed` colours from 10 to 1000 m/yr.
+
+The side panel lists the layers: CARRA2, surface elevation, basal topography, glacier surface, planning
+rasters and ice velocity. Each has a switch and,
+when on, its own variable, colours, colour range and opacity. They are drawn on top of each other,
+and a click reads all that are shown.
+
+Under ice velocity, "Flow lines" draws lines along the flow and "Animate flow" carries particles down
+the glaciers. The motion is sped up beyond recognition: a step is a fraction of a grid cell, longer
+on fast ice.
 
 Glacier outlines are two optional layers, RGI glacier complexes (-C-) and glaciers (-G-), each
 with its own switch. Import them once (the complexes take a couple of minutes; from a network
