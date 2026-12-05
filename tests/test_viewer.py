@@ -818,3 +818,42 @@ def test_a_small_glacier_survives_a_wide_view(tmp_path):
     close = {"bbox": "1000,2000,1800,2600", "width": 8, "height": 6}
     image = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **close}).content)))
     assert (image[..., 3] > 0).sum() == 1
+
+
+def test_heights_can_be_drawn_as_a_shaded_relief(tmp_path):
+    """
+    Check that ``hillshade`` darkens slopes turned away from the north-western sun, and only on heights.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "surface_clipped", 100.0)  # rising to the north: the slope faces south
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    query = {"dataset": "surface_clipped", "variable": "surface_clipped", "crs": "EPSG:5936", "colormap": "white"}
+    view = {"bbox": "1000,2000,2600,2600", "width": 16, "height": 6}
+    flat = np.asarray(Image.open(io.BytesIO(client.get("/api/render", params={**query, **view}).content)))
+    shaded = np.asarray(
+        Image.open(io.BytesIO(client.get("/api/render", params={**query, **view, "hillshade": 50}).content))
+    )
+    assert (flat[:, :8] == 255).all()
+    assert (shaded[:, :8, :3] < 255).all() and (shaded[:, :8, 3] == 255).all()  # darker, still opaque
+    assert (shaded[..., 3] == flat[..., 3]).all()
+
+
+def test_hillshade_is_lit_from_the_north_west():
+    """Check the direction of the light and that flat ground keeps its colour."""
+    rows, columns = np.indices((5, 5), dtype=float)
+    spacing = (1.0, 1.0)
+    assert np.allclose(api.hillshade(np.zeros((5, 5)), spacing), 1.0)
+    facing_west = api.hillshade(columns, spacing)  # rising to the east
+    facing_east = api.hillshade(-columns, spacing)
+    facing_north = api.hillshade(rows, spacing)  # rows run south: rising to the south
+    assert (facing_west > 1.0).all() and (facing_east < 1.0).all() and (facing_north > 1.0).all()
+    assert np.allclose(api.hillshade(np.full((3, 3), np.nan), spacing), 1.0)

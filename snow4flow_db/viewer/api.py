@@ -17,7 +17,8 @@ The endpoints:
 ``/api/field``
     The time step actually shown for a date, and its value range.
 ``/api/render``
-    PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters).
+    PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters). With
+    ``hillshade=<vertical exaggeration>``, heights (surface, bed, glacier surface) are drawn as a shaded relief.
 ``/api/point``
     Time series at a point.
 ``/api/outlines``
@@ -73,6 +74,16 @@ TOLERANCE = {"daily": pd.Timedelta(hours=36), "monthly": pd.Timedelta(days=20)}
 
 #: Largest image side served, pixels.
 MAX_PIXELS = 4096
+
+#: Where the light of a shaded relief comes from: the north-west, 45 degrees up, as on most maps.
+SUN_AZIMUTH = 315.0
+SUN_ALTITUDE = 45.0
+
+#: Brightness kept by a slope in full shadow, as a fraction of its colour.
+SHADE_FLOOR = 0.4
+
+#: Static rasters of heights, which ``hillshade`` in ``/api/render`` shades.
+ELEVATIONS = ("surface", "bed", "surface_clipped")
 
 #: Largest side of a velocity field sent for the flow lines, pixels.
 MAX_FLOW_PIXELS = 512
@@ -267,7 +278,81 @@ def named_colormap(name: str) -> Any:
         raise ValueError(f"unknown colour map {name!r}") from None
 
 
-def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, colormap: str) -> bytes:
+def _slope(values: np.ndarray, axis: int) -> np.ndarray:
+    """
+    Differentiate along an axis, one-sided where a neighbour is missing.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        Values; NaN where there are none.
+    axis : int
+        Axis to differentiate along.
+
+    Returns
+    -------
+    numpy.ndarray
+        Change per pixel; NaN where both neighbours are missing.
+    """
+    padded = np.moveaxis(
+        np.pad(values, [(1, 1) if a == axis else (0, 0) for a in range(values.ndim)], constant_values=np.nan), axis, 0
+    )
+    centre = padded[1:-1]
+    forward, backward = padded[2:] - centre, centre - padded[:-2]
+    both = (forward + backward) / 2
+    slope = np.where(np.isfinite(both), both, np.where(np.isfinite(forward), forward, backward))
+    return np.moveaxis(slope, 0, axis)
+
+
+def hillshade(
+    heights: np.ndarray,
+    spacing: tuple[float, float],
+    z_factor: float = 1.0,
+    azimuth: float = SUN_AZIMUTH,
+    altitude: float = SUN_ALTITUDE,
+) -> np.ndarray:
+    """
+    Shade a grid of heights as lit by a distant sun, as a shaded relief map does.
+
+    Parameters
+    ----------
+    heights : numpy.ndarray
+        ``(height, width)`` heights, top (northern) row first; NaN where there are none.
+    spacing : tuple of float
+        Pixel size ``(dx, dy)`` in the units of the heights.
+    z_factor : float, optional
+        Vertical exaggeration of the heights.
+    azimuth : float, optional
+        Direction the light comes from, degrees clockwise from north.
+    altitude : float, optional
+        Height of the sun above the horizon, degrees.
+
+    Returns
+    -------
+    numpy.ndarray
+        Brightness factors, 1 on flat ground: below 1 on slopes turned away from the sun,
+        above it on slopes facing it; 1 where the slope is unknown.
+    """
+    dx, dy = spacing
+    rows, columns = (_slope(heights.astype(float) * z_factor, axis) for axis in (0, 1))
+    east, north = columns / dx, -rows / dy  # rows run southward
+    az, alt = np.radians(azimuth), np.radians(altitude)
+    lit = (np.sin(alt) - east * np.sin(az) * np.cos(alt) - north * np.cos(az) * np.cos(alt)) / np.sqrt(
+        1.0 + east**2 + north**2
+    )
+    # Relative to flat ground, with a floor so that slopes in shadow keep some of their colour.
+    shade = SHADE_FLOOR + (1.0 - SHADE_FLOOR) * np.clip(lit, 0.0, None) / np.sin(alt)
+    return np.where(np.isfinite(shade), shade, 1.0)
+
+
+def to_png(
+    values: np.ndarray,
+    visible: np.ndarray,
+    vmin: float,
+    vmax: float,
+    colormap: str,
+    shade: np.ndarray | None = None,
+) -> bytes:
     """
     Colour an image of values.
 
@@ -281,6 +366,8 @@ def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, co
         Values at the ends of the colour map.
     colormap : str
         Matplotlib colour map name.
+    shade : numpy.ndarray, optional
+        Same shape: brightness factors the colours are multiplied by (see :func:`hillshade`).
 
     Returns
     -------
@@ -290,6 +377,8 @@ def to_png(values: np.ndarray, visible: np.ndarray, vmin: float, vmax: float, co
     from PIL import Image  # pylint: disable=import-outside-toplevel
 
     rgba = named_colormap(colormap)((values - vmin) / (vmax - vmin), bytes=True)
+    if shade is not None:
+        rgba[..., :3] = np.clip(rgba[..., :3] * shade[..., None], 0, 255).astype(np.uint8)
     rgba[..., 3] = np.where(visible, 255, 0)
     buffer = io.BytesIO()
     Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
@@ -1023,7 +1112,12 @@ def create_app(db: str | Path | None = None) -> Starlette:
             values = viewer.rasters.image(asset, bbox, view_crs(request), width, height)
             vmin, vmax = colour_range(request, lambda: fitted_range(values, signed=name in rasters.SIGNED))
             colormap = param(request, "colormap") or rasters.COLORMAPS.get(name, "viridis")
-            png = to_png(values, np.isfinite(values), vmin, vmax, colormap)
+            z_factor = param(request, "hillshade")
+            shade = None
+            if z_factor and name in ELEVATIONS:
+                spacing = ((bbox[2] - bbox[0]) / width, (bbox[3] - bbox[1]) / height)
+                shade = hillshade(values, spacing, float(z_factor))
+            png = to_png(values, np.isfinite(values), vmin, vmax, colormap, shade)
             return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
         crs = param(request, "crs")
         covered = native_box(bbox, crs)

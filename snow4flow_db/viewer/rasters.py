@@ -654,6 +654,9 @@ class Rasters:
                 height=height,
                 resampling=Resampling.average if patchy else resampling,  # the mean keeps a cell with any value
                 add_alpha=True,
+                # The alpha band, not a NoData value, says what is covered: start from zeros, as GDAL
+                # warns about (and will refuse) starting from a NoData value the output does not have.
+                init_dest=0,
             ) as vrt:
                 # The alpha band says where the raster has a value.
                 return vrt.read(1, out_dtype="float32"), vrt.read(vrt.count) > 0

@@ -90,8 +90,8 @@
     <h2>View</h2>
     <label class="check"><input id="view3d" type="checkbox"> 3D view</label>
     <div id="viewOptions">
-      <label>Vertical exaggeration <span id="exagValue">10</span>&times;
-        <input id="exag" type="range" min="1" max="50" step="1" value="10"></label>
+      <label>Vertical exaggeration <span id="exagValue">5</span>&times;
+        <input id="exag" type="range" min="1" max="50" step="1" value="5"></label>
       <div class="row"><button id="topView">Top view</button><button id="resetView">Reset view</button></div>
       <div class="sub">Drag to turn, right-drag to move, scroll to zoom.</div>
     </div>
@@ -624,8 +624,9 @@ const SCENE = {
   cells: 384,          // heights along the longer side of the view
   pixels: 1536,        // pixels of a layer's image along the longer side
   width: 1000,         // the view's width in scene units
-  exaggeration: 10,    // vertical exaggeration the view starts with
+  exaggeration: 5,     // vertical exaggeration the view starts with
   tilt: 50,            // degrees the camera starts above the horizon
+  hillshade: 1,        // vertical exaggeration of the shaded relief baked into the height layers' images
 };
 const scene3d = { on: false, three: null, renderer: null, scene: null, camera: null, controls: null,
   meshes: {}, request: 0, timer: null, box: "", pending: false };
@@ -643,8 +644,10 @@ async function init3d() {
   renderer.setClearColor(new THREE.Color(getComputedStyle(document.documentElement).getPropertyValue("--map").trim()));
   $("scene").appendChild(renderer.domElement);
   const scene = new THREE.Scene();
-  scene.add(new THREE.AmbientLight(0xffffff, 1.7));
-  const sun = new THREE.DirectionalLight(0xffffff, 2.2);   // from the north-west, as on a shaded relief map
+  // The fine relief is baked into the height layers' images (hillshade); the lights here only
+  // model the large landforms, so plenty of ambient light keeps slopes away from the sun readable.
+  scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+  const sun = new THREE.DirectionalLight(0xffffff, 2.0);   // from the north-west, as the baked-in hillshade
   sun.position.set(-1, 1.2, -1);
   scene.add(sun);
   const camera = new THREE.PerspectiveCamera(35, 1, 1, 20 * SCENE.width);
@@ -695,9 +698,12 @@ function exaggerate() {
   draw3d();
 }
 
+// The bed and the surface are the ground and always drawn opaque; the layers over them can be faded.
+const isGround = (panel) => panel.key === "bed" || panel.key === "surface";
+
 function fade3d(panel) {
   const mesh = scene3d.meshes[panel.key];
-  if (mesh) { mesh.material.opacity = panel.opacity(); draw3d(); }
+  if (mesh && !isGround(panel)) { mesh.material.opacity = panel.opacity(); draw3d(); }
 }
 
 function clear3d() {
@@ -764,7 +770,9 @@ async function rebuild3d() {
   // The bed first, then the surface, then whatever else is shown, laid over the surface.
   const order = (panel) => (panel.key === "bed" ? 0 : panel.key === "surface" ? 1 : 2 + panels.indexOf(panel));
   for (const panel of [...shown].sort((a, b) => order(a) - order(b))) {
-    const query = new URLSearchParams({ ...panel.source.getParams(), ...where, width: pixelsX, height: pixelsY });
+    // Height layers come shaded, pixel by pixel: much finer relief than the mesh's own lighting.
+    const query = new URLSearchParams({ ...panel.source.getParams(), ...where, width: pixelsX, height: pixelsY,
+      hillshade: SCENE.hillshade });
     loading++;
     const texture = loader.load("/api/render?" + query, () => {
       if (--loading === 0 && mine === scene3d.request) {
@@ -773,8 +781,11 @@ async function rebuild3d() {
       draw3d();
     }, undefined, () => { if (mine === scene3d.request) set3dStatus(`${panel.title} could not be drawn.`, true); });
     texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = scene3d.renderer.capabilities.getMaxAnisotropy();   // sharp where the view is oblique
+    const ground = isGround(panel);
     const material = new THREE.MeshLambertMaterial({
-      map: texture, transparent: true, opacity: panel.opacity(), alphaTest: 0.02, side: THREE.DoubleSide,
+      map: texture, transparent: !ground, opacity: ground ? 1 : panel.opacity(), alphaTest: 0.02,
+      side: THREE.DoubleSide,
       // Layers laid over the surface share its heights: lift each a little toward the camera.
       polygonOffset: order(panel) > 1, polygonOffsetFactor: -2 * order(panel), polygonOffsetUnits: -2 * order(panel),
     });
