@@ -9,6 +9,7 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [0.1.1]
 
 ### Changed
+- Viewer: CARRA2 is drawn on top of every other layer, on the map and in the 3D view; it is still listed first.
 - Viewer: the elevation change (`dh`) and its uncertainty (`dh_err`) have left "Planning rasters" for a layer of their own, "Elevation change", listed right below CARRA2 and drawn over the surface elevation and the glacier surface. Like the surface elevation it follows the "Region" selection, all regions on the whole-domain map, with a colour range of -100 to 100 m for `dh` and 0 to 50 m for `dh_err`. It is read past the files' overviews, which lose most glaciers in a wide view. The ITS_LIVE copies among the planning rasters are no longer listed, since "Ice velocity (ITS_LIVE)" shows them.
 - Viewer: layers with only one variable (surface elevation, basal topography, glacier surface) no longer show a "Variable" list; the variable is named in the description below the layer's options.
 - Viewer: "Glacier surface" is listed above "Surface elevation" in the Layers list; it is still drawn on top of it.

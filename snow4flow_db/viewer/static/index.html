@@ -1321,8 +1321,8 @@ async function start() {
   }
 
   // The layers, in the order they are stacked on the map (first at the bottom). The Layers list
-  // follows that order, except that the glacier surface is listed above the surface elevation and
-  // the elevation change right below CARRA2.
+  // follows that order, except that CARRA2, drawn on top, is listed first, the elevation change
+  // right below it, and the glacier surface above the surface elevation.
   const of = (dataset) => catalog.layers.filter((layer) => layer.dataset === dataset);
   const described = (layer) => `${layer.long_name} (${layer.variable})`;
   // The elevation change has a layer of its own, which follows the "Region" selection like the
@@ -1339,8 +1339,6 @@ async function start() {
   const otherPlanning = planning.filter((layer) =>
     !ELEVATION_CHANGE.includes(layer.variable) && !layer.variable.startsWith("its_live"));
   const entries = [
-    { key: "carra2", title: "CARRA2", layers: of("carra2"), name: described,
-      group: (l) => `${l.frequency}, ${l.level_type === "pressure" ? "pressure levels" : "single level"}` },
     { key: "surface", title: "Surface elevation", layers: of("surface"), name: described, group: () => "", on: true },
     { key: "bed", title: "Basal topography", layers: of("bed"), name: described, group: () => "",
       extra: `<label>Ice thickness<select class="product"></select></label>`,
@@ -1372,6 +1370,8 @@ async function start() {
         el("flowAnimate").onchange = update;
         panel.onSwitch = update;
       } },
+    { key: "carra2", title: "CARRA2", layers: of("carra2"), name: described,
+      group: (l) => `${l.frequency}, ${l.level_type === "pressure" ? "pressure levels" : "single level"}` },
   ].filter((entry) => entry.layers.length);
   // The map opens with the surface elevation, the glaciers and the ice velocity; with none of
   // them (no planning rasters, no network), the first layer there is.
@@ -1379,9 +1379,10 @@ async function start() {
   panels = entries.map(makePanel);
   const listed = (key) => panels.find((panel) => panel.key === key);
   if (listed("glaciers") && listed("surface")) $("panels").insertBefore(listed("glaciers").root, listed("surface").root);
-  // The elevation change is drawn over the surface and the glaciers, but listed right below CARRA2.
+  // CARRA2 is drawn over everything but listed first, the elevation change right below it.
   const first = listed("glaciers") || listed("surface");
   if (listed("dh") && first) $("panels").insertBefore(listed("dh").root, first.root);
+  if (listed("carra2")) $("panels").insertBefore(listed("carra2").root, $("panels").firstChild);
 
   const base = new ol.layer.Tile({ source: new ol.source.OSM(), opacity: 0.6 });
 
