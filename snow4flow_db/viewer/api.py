@@ -18,7 +18,8 @@ The endpoints:
     The time step actually shown for a date, and its value range.
 ``/api/render``
     PNG of a field for a bounding box (accepts OpenLayers' WMS-style parameters). With
-    ``hillshade=<vertical exaggeration>``, heights (surface, bed, glacier surface) are drawn as a shaded relief.
+    ``hillshade=<vertical exaggeration>``, heights (surface, bed, glacier surface) are drawn as a shaded relief;
+    with ``relief=<vertical exaggeration>``, only their shading is drawn, in greys, to be multiplied over other layers.
 ``/api/point``
     Time series at a point.
 ``/api/outlines``
@@ -379,6 +380,34 @@ def to_png(
     rgba = named_colormap(colormap)((values - vmin) / (vmax - vmin), bytes=True)
     if shade is not None:
         rgba[..., :3] = np.clip(rgba[..., :3] * shade[..., None], 0, 255).astype(np.uint8)
+    rgba[..., 3] = np.where(visible, 255, 0)
+    buffer = io.BytesIO()
+    Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
+    return buffer.getvalue()
+
+
+def relief_png(shade: np.ndarray, visible: np.ndarray) -> bytes:
+    """
+    Draw a shaded relief in greys, to be laid over other layers with a multiply blend.
+
+    Parameters
+    ----------
+    shade : numpy.ndarray
+        ``(height, width)`` brightness factors from :func:`hillshade`, 1 on flat ground.
+    visible : numpy.ndarray
+        Boolean, same shape: the pixels to draw; the rest are transparent.
+
+    Returns
+    -------
+    bytes
+        A PNG: white on flat ground and slopes facing the sun, which multiply leaves unchanged;
+        darker grey on slopes turned away from it.
+    """
+    from PIL import Image  # pylint: disable=import-outside-toplevel
+
+    grey = np.rint(np.clip(shade, 0.0, 1.0) * 255).astype(np.uint8)  # rounded: flat ground is exactly white
+    rgba = np.empty(shade.shape + (4,), np.uint8)
+    rgba[..., :3] = grey[..., None]
     rgba[..., 3] = np.where(visible, 255, 0)
     buffer = io.BytesIO()
     Image.fromarray(rgba, "RGBA").save(buffer, "PNG", compress_level=1)
@@ -1109,12 +1138,22 @@ def create_app(db: str | Path | None = None) -> Starlette:
         asset = planning(request)
         if asset is not None:
             name = asset["variables"][0]
-            values = viewer.rasters.image(asset, bbox, view_crs(request), width, height)
+            relief = param(request, "relief")
+            if relief:
+                if name not in ELEVATIONS:
+                    raise ValueError(f"relief needs a layer of heights ({', '.join(ELEVATIONS)}), not {name!r}")
+                values = viewer.rasters.image(asset, bbox, view_crs(request), width, height, smooth=True)
+                spacing = ((bbox[2] - bbox[0]) / width, (bbox[3] - bbox[1]) / height)
+                png = relief_png(hillshade(values, spacing, float(relief)), np.isfinite(values))
+                return Response(png, media_type="image/png", headers={"Cache-Control": "max-age=3600"})
+            z_factor = param(request, "hillshade")
+            shaded = bool(z_factor) and name in ELEVATIONS
+            # A shaded relief needs smoothly changing slopes where the pixels are finer than the cells.
+            values = viewer.rasters.image(asset, bbox, view_crs(request), width, height, smooth=shaded)
             vmin, vmax = colour_range(request, lambda: fitted_range(values, signed=name in rasters.SIGNED))
             colormap = param(request, "colormap") or rasters.COLORMAPS.get(name, "viridis")
-            z_factor = param(request, "hillshade")
             shade = None
-            if z_factor and name in ELEVATIONS:
+            if shaded and z_factor:  # z_factor again, for mypy
                 spacing = ((bbox[2] - bbox[0]) / width, (bbox[3] - bbox[1]) / height)
                 shade = hillshade(values, spacing, float(z_factor))
             png = to_png(values, np.isfinite(values), vmin, vmax, colormap, shade)

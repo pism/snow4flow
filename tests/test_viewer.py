@@ -857,3 +857,103 @@ def test_hillshade_is_lit_from_the_north_west():
     facing_north = api.hillshade(rows, spacing)  # rows run south: rising to the south
     assert (facing_west > 1.0).all() and (facing_east < 1.0).all() and (facing_north > 1.0).all()
     assert np.allclose(api.hillshade(np.full((3, 3), np.nan), spacing), 1.0)
+
+
+def test_a_file_that_stops_reading_is_opened_again(tmp_path):
+    """
+    Check that a raster read through a kept-open file that has gone bad is read again from a fresh one.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "surface", 100.0)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    rasters = api.Viewer(db).rasters
+    asset = rasters.asset(None, None, "surface", dataset="surface")
+    bbox = (1000.0, 2000.0, 1800.0, 2600.0)
+    first = rasters.image(asset, bbox, "EPSG:5936", 8, 6)
+    assert np.isfinite(first).all()
+
+    # Break every file kept open, as a drive that stops answering reads would.
+    opened = list(rasters._open.values())  # pylint: disable=protected-access
+    assert opened
+    for source in opened:
+        source.close()
+
+    assert np.array_equal(rasters.image(asset, bbox, "EPSG:5936", 8, 6), first)
+    assert 100.0 <= rasters.value(asset, 1400.0, 2300.0, "EPSG:5936")["value"] <= 106.0
+    assert all(source.closed for source in opened)  # the broken ones were let go, not reused
+
+
+def test_relief_is_the_shading_alone_in_greys(tmp_path):
+    """
+    Check that ``relief`` draws only the shading of heights, in greys, and refuses other layers.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "surface", 100.0)  # rising to the north: the slope faces south
+    write_product(runs / "maffezzoli", "dh", -3.0)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    view = {"crs": "EPSG:5936", "bbox": "1000,2000,2600,2600", "width": 16, "height": 6}
+    surface = {"dataset": "surface", "variable": "surface"}
+    image = np.asarray(
+        Image.open(io.BytesIO(client.get("/api/render", params={**surface, **view, "relief": 50}).content))
+    )
+    inside, outside = image[:, :8], image[:, 8:]
+    assert (inside[..., 0] == inside[..., 1]).all() and (inside[..., 1] == inside[..., 2]).all()  # grey
+    assert (inside[..., :3] < 255).all() and (inside[..., 3] == 255).all()  # darker than flat ground
+    assert (outside[..., 3] == 0).all()
+    flat = np.asarray(
+        Image.open(io.BytesIO(client.get("/api/render", params={**surface, **view, "relief": 0.001}).content))
+    )
+    assert (flat[:, :8, :3] == 255).all()  # all but flat: white, which a multiply leaves alone
+
+    planning = {"dataset": "s4f_planning", "region": REGION, "product": "maffezzoli", "variable": "dh"}
+    assert client.get("/api/render", params={**planning, **view, "relief": 1}).status_code == 400
+
+
+def test_a_planning_raster_without_a_region_is_read_from_every_region(tmp_path):
+    """
+    Check that a planning raster asked for without a region covers every region.
+
+    The elevation change is asked for this way on the whole-domain map.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    other = "S4F_target_03"
+    write_product(runs / "maffezzoli", "dh", -3.0)
+    write_product(runs / "maffezzoli", "dh", 2.0, region=other, crs="EPSG:3413")
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    which = {"dataset": "s4f_planning", "variable": "dh", "product": "maffezzoli"}
+    at = {"x": 1400.0, "y": 2300.0}
+    # Both test rasters fill the same box of coordinates, each in its own projection.
+    # Each row to the north is one larger, so the same point is 5 apart in the two.
+    first = client.get("/api/point", params={**which, **at, "region": REGION, "crs": "EPSG:5936"}).json()
+    second = client.get("/api/point", params={**which, **at, "crs": "EPSG:3413"}).json()
+    assert second["values"][0] == pytest.approx(first["values"][0] + 5.0)
+    # Without a region every raster is tried: the one the point falls on answers.
+    assert client.get("/api/point", params={**which, **at, "crs": "EPSG:5936"}).json()["values"] == first["values"]
+    view = {"crs": "EPSG:3413", "bbox": "1000,2000,1800,2600", "width": 8, "height": 6, "vmin": -5, "vmax": 5}
+    image = client.get("/api/render", params={**which, **view})
+    assert (np.asarray(Image.open(io.BytesIO(image.content)))[..., 3] == 255).all()
