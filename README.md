@@ -1,5 +1,10 @@
 # snow4flow-db
 
+[![License: GPL-3.0](https://img.shields.io/github/license/pism/snow4flow)](https://opensource.org/licenses/GPL-3.0)
+[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
+[![Checked with mypy](http://www.mypy-lang.org/static/mypy_badge.svg)](http://mypy-lang.org/)
+[![linting: pylint](https://img.shields.io/badge/linting-pylint-yellowgreen)](https://github.com/pylint-dev/pylint)
+
 A catalog of, and access layer to, Snow4Flow data sets. Data files stay where they are, exactly
 as they were delivered; a SQLite catalog records what each file holds so it can be found,
 checked for gaps and opened lazily.
