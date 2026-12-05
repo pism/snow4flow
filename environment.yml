@@ -3,7 +3,7 @@
 #   conda env create -f environment.yml
 #   conda activate snow4flow
 #
-name: snow4flow
+name: s4f-database
 channels:
   - conda-forge
 dependencies:

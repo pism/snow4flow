@@ -15,12 +15,15 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Callable, TypedDict, TypeVar
 
 import numpy as np
 
 from snow4flow_db.catalog import Catalog
 from snow4flow_db.drivers import s4f_planning
+
+#: What a read returns, for :meth:`Rasters._reopening`.
+T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +142,8 @@ RANGES = {
     "surface": (0.0, 3500.0),
     "bed": (-2000.0, 3500.0),
     "surface_clipped": (0.0, 3500.0),
+    "dh": (-100.0, 100.0),
+    "dh_err": (0.0, 50.0),
 }
 
 #: Variables coloured around zero.
@@ -152,8 +157,9 @@ ZERO_IS_EMPTY = ("thickness",)
 
 #: Variables that hold values in scattered patches (glaciers) among cells without a value. The
 #: overviews of the planning files lose such patches, since a cell without a value empties the
-#: coarser cell it falls in, so these are not read through the overviews.
-PATCHY = ("surface_clipped",)
+#: coarser cell it falls in, so these are not read through the overviews. The elevation change
+#: and its uncertainty are given on the glaciers alone.
+PATCHY = ("surface_clipped", "dh", "dh_err")
 
 #: How much coarser than the file the grid kept for wide views of a :data:`PATCHY` variable is.
 COARSE = 8
@@ -398,8 +404,9 @@ class Rasters:
         Parameters
         ----------
         region : str
-            Region id. For ITS_LIVE, the surface elevation and the basal topography
-            it may be left out, which gives every region as one layer.
+            Region id. It may be left out, which gives every region as one layer
+            (for a planning raster, the first product of each region unless
+            ``product`` is given).
         product : str
             Ice-thickness product of the run. The basal topography takes the first of
             :meth:`bed_products` if it is left out; the surface elevation does not use it.
@@ -433,6 +440,10 @@ class Rasters:
             found = [{**parts[0], "dataset": dataset, "parts": parts}] if parts else []
         else:
             found = self._assets(region=region or "*", product=product, variable=variable) if variable else []
+            if not region and len(found) > 1:
+                # Every region as one layer, each read where the view reaches it.
+                parts = self.mosaic(variable, None, product)  # type: ignore[arg-type]
+                found = [{**parts[0], "parts": parts}]
         if len(found) != 1:
             raise NotAvailable(f"no {dataset} raster {variable} for {region} ({product})")
         return found[0]
@@ -464,6 +475,37 @@ class Rasters:
         while len(self._open) > OPEN_SIZE:
             self._open.popitem(last=False)[1].close()
         return self._open[key]
+
+    def _reopening(self, read: Callable[[], T]) -> T:
+        """
+        Read through the open files, opening them again if a read fails.
+
+        A file kept open can stop giving data while the file itself is fine: on an external
+        exFAT drive, reads through a file open for a while have come back empty ("got 0 bytes")
+        and kept failing until the server was restarted. Call with the lock held.
+
+        Parameters
+        ----------
+        read : callable
+            Does the reading; called again, once, with every file freshly opened if it fails.
+
+        Returns
+        -------
+        object
+            What ``read`` returns.
+        """
+        from rasterio.errors import RasterioIOError  # pylint: disable=import-outside-toplevel
+
+        try:
+            return read()
+        except RasterioIOError as error:
+            logger.warning("a read failed (%s); opening the files again", error)
+            while self._open:
+                try:
+                    self._open.popitem()[1].close()
+                except Exception:  # pylint: disable=broad-exception-caught  # closing a broken file
+                    pass
+            return read()
 
     def _overview(self, asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str, width: int) -> Any:
         """
@@ -592,7 +634,13 @@ class Rasters:
         return right >= xmin and left <= xmax and top >= ymin and bottom <= ymax
 
     def image(
-        self, asset: dict[str, Any], bbox: tuple[float, float, float, float], crs: str, width: int, height: int
+        self,
+        asset: dict[str, Any],
+        bbox: tuple[float, float, float, float],
+        crs: str,
+        width: int,
+        height: int,
+        smooth: bool = False,
     ) -> np.ndarray:
         """
         Read a raster as it appears in a map image.
@@ -607,6 +655,10 @@ class Rasters:
             Projection of the image, anything GDAL understands.
         width, height : int
             Image size, pixels.
+        smooth : bool, optional
+            Interpolate with a cubic spline instead of bilinearly (categorical rasters are always
+            read by nearest neighbour): slopes then change smoothly from cell to cell, which a
+            shaded relief of pixels finer than the raster's cells needs.
 
         Returns
         -------
@@ -624,7 +676,7 @@ class Rasters:
             merged = np.full((height, width), np.nan, dtype="float32")
             for part in asset["parts"]:
                 if self._reaches(part, bbox, crs):
-                    values = self.image(part, bbox, crs, width, height)
+                    values = self.image(part, bbox, crs, width, height, smooth)
                     merged = np.where(np.isnan(merged), values, merged)
             return merged
 
@@ -646,13 +698,16 @@ class Rasters:
             """
             patchy = what.get("variables", [None])[0] in PATCHY
             source = (self._patches if patchy else self._overview)(what, bbox, crs, width)
+            # The mean keeps a cell with any value, for patchy rasters seen from afar; where pixels
+            # are finer than the cells it only repeats each cell, which a smooth read must not.
+            finer = (bbox[2] - bbox[0]) / width < abs(source.res[0])
             with WarpedVRT(
                 source,
                 crs=crs,
                 transform=from_bounds(*bbox, width, height),
                 width=width,
                 height=height,
-                resampling=Resampling.average if patchy else resampling,  # the mean keeps a cell with any value
+                resampling=Resampling.average if patchy and not (smooth and finer) else resampling,
                 add_alpha=True,
                 # The alpha band, not a NoData value, says what is covered: start from zeros, as GDAL
                 # warns about (and will refuse) starting from a NoData value the output does not have.
@@ -662,11 +717,25 @@ class Rasters:
                 return vrt.read(1, out_dtype="float32"), vrt.read(vrt.count) > 0
 
         categorical = asset["variables"][0] in CATEGORICAL
-        with self._lock, rasterio.Env(**REMOTE_OPTIONS):
-            values, covered = read(asset, Resampling.nearest if categorical else Resampling.bilinear)
+
+        def read_all() -> tuple[np.ndarray, np.ndarray]:
+            """
+            Read the values, and where they are covered, inside the mask if the asset has one.
+
+            Returns
+            -------
+            tuple of numpy.ndarray
+                The values, and where they count.
+            """
+            continuous = Resampling.cubic_spline if smooth else Resampling.bilinear
+            values, covered = read(asset, Resampling.nearest if categorical else continuous)
             if asset.get("mask"):
                 mask, known = read({"path": asset["mask"]}, Resampling.nearest)
                 covered &= known & (mask == 1)
+            return values, covered
+
+        with self._lock, rasterio.Env(**REMOTE_OPTIONS):
+            values, covered = self._reopening(read_all)
         values[~covered] = np.nan
         if asset["variables"][0] in ZERO_IS_EMPTY:
             values[values <= 0.0] = np.nan
@@ -761,12 +830,23 @@ class Rasters:
         longitude, latitude = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(x, y)
         import rasterio  # pylint: disable=import-outside-toplevel
 
-        with self._lock, rasterio.Env(**REMOTE_OPTIONS):
-            source = self._source(asset)
-            (sample,) = source.sample([(fx, fy)], masked=True)
+        def sample_at() -> Any:
+            """
+            Read the value at the point, masked outside the asset's mask if it has one.
+
+            Returns
+            -------
+            numpy.ma.MaskedArray
+                One value.
+            """
+            (found,) = self._source(asset).sample([(fx, fy)], masked=True)
             if asset.get("mask"):
                 (ice,) = self._source({"path": asset["mask"]}).sample([(fx, fy)], masked=True)
                 if np.ma.is_masked(ice[0]) or ice[0] != 1:
-                    sample = np.ma.masked_all(1)
+                    return np.ma.masked_all(1)
+            return found
+
+        with self._lock, rasterio.Env(**REMOTE_OPTIONS):
+            sample = self._reopening(sample_at)
         value = None if np.ma.is_masked(sample[0]) or not np.isfinite(float(sample[0])) else float(sample[0])
         return {"value": value, "latitude": latitude, "longitude": longitude}

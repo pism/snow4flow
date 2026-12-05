@@ -52,8 +52,15 @@
   main { flex: 1; position: relative; min-width: 0; }
   #map { position: absolute; inset: 0; background: var(--map); }
   #flow { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #map .relief { mix-blend-mode: multiply; }
   #scene { position: absolute; inset: 0; background: var(--map); display: none; }
   #scene canvas { display: block; width: 100%; height: 100%; }
+  #nav3d { position: absolute; right: 12px; bottom: 12px; display: none; grid-template-columns: repeat(4, 32px);
+           gap: 4px; padding: 6px; background: color-mix(in srgb, var(--panel) 80%, transparent);
+           border: 1px solid var(--line); border-radius: 8px; user-select: none; -webkit-user-select: none; }
+  #nav3d.on { display: grid; }
+  #nav3d button { width: 32px; height: 32px; padding: 0; font-size: 15px; line-height: 1; touch-action: none; }
+  #nav3d button.held { border-color: var(--accent); color: var(--accent); }
   #viewOptions { display: none; flex-direction: column; gap: 8px; margin-top: 8px; }
   #viewOptions.on { display: flex; }
   #chart { position: absolute; left: 12px; right: 12px; bottom: 12px; background: var(--panel);
@@ -88,12 +95,14 @@
   </div>
   <div>
     <h2>View</h2>
-    <label class="check"><input id="view3d" type="checkbox"> 3D view</label>
+    <label class="check"><input id="view3d" type="checkbox" checked> 3D view</label>
+    <label class="check" style="margin-top:6px"><input id="relief" type="checkbox" checked> Shaded relief</label>
     <div id="viewOptions">
-      <label>Vertical exaggeration <span id="exagValue">5</span>&times;
-        <input id="exag" type="range" min="1" max="50" step="1" value="5"></label>
+      <label>Vertical exaggeration <span id="exagValue">3</span>&times;
+        <input id="exag" type="range" min="1" max="50" step="1" value="3"></label>
       <div class="row"><button id="topView">Top view</button><button id="resetView">Reset view</button></div>
-      <div class="sub">Drag to turn, right-drag to move, scroll to zoom.</div>
+      <div class="sub">Drag to turn, right-drag to move, scroll to zoom; or hold the buttons at the lower
+        right, or the keys W A S D (or the arrows) to move, Q E to turn and Z X to zoom.</div>
     </div>
     <div id="viewStatus" class="status"></div>
   </div>
@@ -112,6 +121,16 @@
   <div id="map"></div>
   <canvas id="flow" aria-hidden="true"></canvas>
   <div id="scene"></div>
+  <div id="nav3d" role="group" aria-label="Move the view">
+    <button data-move="turnLeft" title="Turn left (Q)" aria-label="Turn left (Q)">&#x21BA;</button>
+    <button data-move="forward" title="Forward (W or &uarr;)" aria-label="Forward (W or up arrow)">&#x25B2;</button>
+    <button data-move="turnRight" title="Turn right (E)" aria-label="Turn right (E)">&#x21BB;</button>
+    <button data-move="zoomIn" title="Zoom in (Z, I or +)" aria-label="Zoom in (Z, I or +)">+</button>
+    <button data-move="left" title="Left (A or &larr;)" aria-label="Left (A or left arrow)">&#x25C0;</button>
+    <button data-move="back" title="Back (S or &darr;)" aria-label="Back (S or down arrow)">&#x25BC;</button>
+    <button data-move="right" title="Right (D or &rarr;)" aria-label="Right (D or right arrow)">&#x25B6;</button>
+    <button data-move="zoomOut" title="Zoom out (X, O or -)" aria-label="Zoom out (X, O or minus)">&minus;</button>
+  </div>
   <div id="chart">
     <header>
       <div><strong id="cwhere"></strong></div>
@@ -146,7 +165,7 @@ const REGIONS = {
 const COLORMAPS = ["viridis", "RdYlBu_r", "coolwarm", "Blues", "PuBu", "inferno", "magma", "cividis",
   "terrain", "turbo", "RdBu", "RdBu_r", "Greys", "cmg.speed", "cmg.aktopo", "cmg.akbathtopo", "white"];
 const viewCrs = () => map.getView().getProjection().getCode();
-let gridExtent, outlineLayers = [], panels = [];
+let gridExtent, outlineLayers = [], panels = [], relief = null;
 const meridians = {};   // central meridian of each projection, degrees
 let map, marker;
 const OUTLINE_COLOURS = { complexes: "#111111", glaciers: "#c2185b" };
@@ -177,7 +196,7 @@ function makePanel({ key, title, layers, group, name, on, extra, wire }) {
   root.innerHTML = `
     <label class="check head"><input type="checkbox" class="on"> ${title}</label>
     <div class="options">
-      <label>Variable<select class="layer"></select></label>
+      <label class="layerBox">Variable<select class="layer"></select></label>
       <label class="levelBox">Pressure level (hPa)<select class="level"></select></label>
       <div class="dateBox">
         <label for="date-${key}">Date</label>
@@ -215,6 +234,9 @@ function makePanel({ key, title, layers, group, name, on, extra, wire }) {
   const names = Object.keys(groups);
   el("layer").innerHTML = names.length === 1 ? options(groups[names[0]])
     : names.map((g) => `<optgroup label="${g}">${options(groups[g])}</optgroup>`).join("");
+  // A layer with one variable (surface elevation, basal topography, glacier surface) needs no
+  // choice: its name is in the description below.
+  el("layerBox").style.display = layers.length > 1 ? "" : "none";
 
   const status = (text, isError = false) => {
     el("status").textContent = text;
@@ -235,13 +257,14 @@ function makePanel({ key, title, layers, group, name, on, extra, wire }) {
   panel.selection = () => {
     const layer = panel.layer;
     if (layer.dataset === "its_live") return { dataset: layer.dataset, variable: layer.variable };
-    if (["surface", "bed", "surface_clipped"].includes(layer.dataset)) {
+    if (["surface", "bed", "surface_clipped"].includes(layer.dataset) || layer.regions) {
       // The raster of the region shown; all of them on the whole-domain map.
       // The region is always sent, empty for all: the map layer keeps a parameter that is left out.
       const rgi = REGIONS[$("region").value].rgi;
       const region = rgi ? Object.keys(layer.regions).find((key) => key.endsWith("_" + rgi)) || "RGI " + rgi : "";
       const params = { dataset: layer.dataset, variable: layer.variable, region };
       if (layer.dataset === "bed") params.product = el("product").value;   // the bed depends on the ice thickness
+      if (layer.dataset === "s4f_planning") params.product = layer.product;
       return params;
     }
     if (layer.dataset === "s4f_planning") {
@@ -312,10 +335,12 @@ function makePanel({ key, title, layers, group, name, on, extra, wire }) {
   };
 
   panel.refresh = async () => {
+    if (panel.key === "surface") updateRelief();
     root.classList.toggle("on", panel.isOn());
     if (panel.onSwitch) panel.onSwitch();
-    if (!panel.isOn()) { image.setVisible(false); build3d(); return; }
+    // Switching off also outdates a reading still on its way, which would show the layer again.
     const mine = ++panel.request;
+    if (!panel.isOn()) { image.setVisible(false); build3d(); return; }
     const params = panel.selection();
     status("Reading the field… a first look at an area and period can take a while.");
     let info;
@@ -345,7 +370,7 @@ function makePanel({ key, title, layers, group, name, on, extra, wire }) {
     build3d();
     const layer = panel.layer;
     const what = info.time ? info.time.replace("T", " ").slice(0, 16) + " UTC"
-      : layer.dataset === "s4f_planning" ? `${layer.region}, ${layer.product}`
+      : layer.dataset === "s4f_planning" ? `${params.region || Object.keys(layer.regions || {}).join(", ")}, ${layer.product}`
       : layer.dataset === "its_live" ? `${Object.values(layer.regions).join(", ")} (${layer.product})`
       : ["surface", "surface_clipped"].includes(layer.dataset) ? (params.region || Object.keys(layer.regions).join(", "))
       : layer.dataset === "bed" ? `${params.region || Object.keys(layer.regions).join(", ")}, ${params.product}`
@@ -403,6 +428,8 @@ const FLOW = {
   step: 0.6,        // cells the fastest ice moves per frame
   spacing: 3,       // cells between flow lines
   reach: 60,        // steps a flow line is followed each way
+  pixels3d: 1536,   // pixels of the 3D view's flow image along the longer side
+  line3d: 1.2,      // its lines are this much wider than the map's
 };
 
 function decodeFloats(text) {
@@ -415,9 +442,12 @@ function decodeFloats(text) {
 async function loadFlow() {
   if (!map) return;
   if (!flow.lines && !flow.animate) { flow.field = null; stopFlow(); drawFlow(); return; }
+  // The 3D view asks for the flow of the area it has read, once it has read one.
+  const area = scene3d.on ? scene3d.area : null;
+  if (scene3d.on && !area) return;
   const mine = ++flow.request;
   const view = map.getView();
-  const extent = view.calculateExtent(map.getSize());
+  const extent = area || view.calculateExtent(map.getSize());
   const height = Math.max(8, Math.round(FLOW.cells * (extent[3] - extent[1]) / (extent[2] - extent[0])));
   let field;
   try {
@@ -429,8 +459,10 @@ async function loadFlow() {
     if (mine === flow.request) setStatus(`Flow: ${error.message}`, true);
     return;
   }
-  if (mine !== flow.request || view !== map.getView()) return;   // the view has moved on meanwhile
+  // The view has moved on meanwhile.
+  if (mine !== flow.request || view !== map.getView() || (scene3d.on ? scene3d.area : null) !== area) return;
   field.u = decodeFloats(field.u);
+  field.area = area;
   field.v = decodeFloats(field.v);
   field.view = view;
   field.dx = (field.bbox[2] - field.bbox[0]) / field.width;
@@ -517,7 +549,12 @@ function flowLines(field) {
   return paths;
 }
 
+// Whether a flow field is that of what is shown: the 3D view's area, or the map's view.
+const flowShown = (field) => !!field && (scene3d.on ? !!field.area && field.area === scene3d.area
+  : !field.area && field.view === map.getView());
+
 function drawFlow() {
+  if (scene3d.on) { drawFlow3d(); return; }
   const canvas = $("flow");
   const [width, height] = map.getSize() || [0, 0];
   const ratio = window.devicePixelRatio || 1;
@@ -529,7 +566,7 @@ function drawFlow() {
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
   context.clearRect(0, 0, width, height);
   const field = flow.field;
-  if (!field || field.view !== map.getView()) return;
+  if (!flowShown(field)) return;
   // Map coordinates to pixels is one affine map, also while the view is turned or being dragged.
   const [x0, y0] = field.bbox, unit = field.dx;
   const origin = map.getPixelFromCoordinate([x0, y0]);
@@ -539,6 +576,32 @@ function drawFlow() {
   const bx = (up[0] - origin[0]) / unit, by = (up[1] - origin[1]) / unit;
   const px = (p) => origin[0] + (p[0] - x0) * ax + (p[1] - y0) * bx;
   const py = (p) => origin[1] + (p[0] - x0) * ay + (p[1] - y0) * by;
+  paintFlow(context, px, py, 1);
+}
+
+// The flow in the 3D view: painted into the image draped over the surface of the area read.
+function drawFlow3d() {
+  const mesh = scene3d.detail && scene3d.detail.meshes.flow;
+  if (!mesh) return;
+  const canvas = mesh.material.map.image;
+  const context = canvas.getContext("2d");
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  const shown = flowShown(flow.field) && (flow.paths.length > 0 || flow.particles.length > 0);
+  if (shown) {
+    const box = scene3d.area;
+    const sx = canvas.width / (box[2] - box[0]), sy = canvas.height / (box[3] - box[1]);
+    paintFlow(context, (p) => (p[0] - box[0]) * sx, (p) => (box[3] - p[1]) * sy, FLOW.line3d);
+  }
+  if (shown || mesh.visible) {
+    mesh.visible = shown;
+    mesh.material.map.needsUpdate = true;
+    draw3d();
+  }
+}
+
+// Flow lines and particles, through px and py from map coordinates to pixels, `wide` times as
+// wide as on the map.
+function paintFlow(context, px, py, wide) {
   context.lineCap = "round";
   context.lineJoin = "round";
   if (flow.paths.length) {
@@ -551,11 +614,11 @@ function drawFlow() {
       context.stroke();
     };
     // A dark edge under a light line, so it reads on any colour beneath.
-    context.strokeStyle = "rgba(0, 0, 0, 0.35)"; context.lineWidth = 2.2; trace();
-    context.strokeStyle = "rgba(255, 255, 255, 0.8)"; context.lineWidth = 0.9; trace();
+    context.strokeStyle = "rgba(0, 0, 0, 0.35)"; context.lineWidth = 2.2 * wide; trace();
+    context.strokeStyle = "rgba(255, 255, 255, 0.8)"; context.lineWidth = 0.9 * wide; trace();
   }
   if (flow.particles.length) {
-    context.lineWidth = 1.6;
+    context.lineWidth = 1.6 * wide;
     // One stroke per place along the trail, so the tail can be fainter than the head.
     for (let k = 1; k < FLOW.trail; k++) {
       context.strokeStyle = `rgba(255, 255, 255, ${(k / FLOW.trail).toFixed(2)})`;
@@ -578,7 +641,7 @@ function startFlow() {
     flow.timer = requestAnimationFrame(frame);
     if (now - last < 33) return;   // about thirty frames a second
     last = now;
-    if (flow.field && flow.field.view === map.getView()) moveParticles();
+    if (flowShown(flow.field)) moveParticles();
     drawFlow();
   };
   flow.timer = requestAnimationFrame(frame);
@@ -616,20 +679,57 @@ function showRegion() {
   outlineLayers.forEach((entry) => entry.load());
 }
 
+// The shaded relief of the 2D map: the surface elevation's shading in greys, laid over the data
+// layers with a multiply blend, as a hillshade layer is in QGIS. Flat ground and slopes facing the
+// sun are white and leave the colours beneath as they are; slopes turned away darken them. It is
+// the surface elevation of the region shown, whether or not that layer is switched on. (The 3D
+// view shades its height layers itself.)
+const RELIEF = { exaggeration: 1 };
+
+function makeRelief() {
+  const source = new ol.source.ImageWMS({ url: "/api/render", params: {}, ratio: 1, hidpi: false });
+  // Its own canvas (a class name of its own), blended with the layers beneath by CSS.
+  const layer = new ol.layer.Image({ source, visible: false, className: "relief" });
+  return { source, layer };
+}
+
+function updateRelief() {
+  const surface = panels.find((panel) => panel.key === "surface");
+  if (!relief || !surface || !surface.layer) return;
+  const { dataset, variable, region } = surface.selection();
+  relief.source.updateParams({ dataset, variable, region, relief: RELIEF.exaggeration });
+  relief.layer.setVisible($("relief").checked);
+}
+
 // The 3D view: the area on the map as terrain that can be turned and tilted. The basal
 // topography is drawn first, the surface elevation on top of it, and every other layer shown
 // is laid over the surface. Each is a grid of heights from /api/heights wearing the same image
 // the map shows (/api/render), so colours, ranges and opacities are those of the Layers list.
 const SCENE = {
   cells: 384,          // heights along the longer side of the view
-  pixels: 1536,        // pixels of a layer's image along the longer side
+  pixels: 2048,        // pixels of a layer's image along the longer side
   width: 1000,         // the view's width in scene units
-  exaggeration: 5,     // vertical exaggeration the view starts with
+  exaggeration: 3,     // vertical exaggeration the view starts with
   tilt: 50,            // degrees the camera starts above the horizon
   hillshade: 1,        // vertical exaggeration of the shaded relief baked into the height layers' images
+  distance: 1.3,       // the camera starts this many view widths from the point it looks at
+  // Zooming in or out reads the terrain again around what the camera looks at, so that it keeps
+  // its detail: once the camera has been still for `after` ms, if it is `zoom` times closer or
+  // farther than it starts from, or looks at the outer half of the area. The area read is never
+  // narrower than `smallest` metres nor wider than `largest` times the map's.
+  // 10 km is about 100 cells of the 90 m surface elevation, finer than the 384 heights across.
+  // Around the area read, areas `ring` times as wide are shown, read as coarsely, up to the map's,
+  // their images with `coarser` times fewer pixels.
+  refine: { after: 400, zoom: 2, smallest: 10000, largest: 4, ring: 4, coarser: 2 },
 };
 const scene3d = { on: false, three: null, renderer: null, scene: null, camera: null, controls: null,
-  meshes: {}, request: 0, timer: null, box: "", pending: false };
+  meshes: {}, request: 0, timer: null, refineTimer: null, pending: false,
+  detail: null,    // the meshes of the area read: { group, meshes, frame, box, ... } from read3d
+  sets: [],        // that, then larger areas around it read more coarsely, up to the map's whole area
+  home: null,    // the area of the map when the view was switched on: "Reset view" goes back to it
+  area: null,    // the area the terrain was read for: [xmin, ymin, xmax, ymax] in the map's projection
+  frame: null,   // where that area is in the scene: its centre and scene units per metre
+};
 
 function set3dStatus(text, isError = false) {
   $("viewStatus").textContent = text;
@@ -641,6 +741,7 @@ async function init3d() {
   const [THREE, addons] = await Promise.all([import("three"), import("three/addons/controls/OrbitControls.js")]);
   const renderer = new THREE.WebGLRenderer({ antialias: true });   // throws where there is no WebGL
   renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.localClippingEnabled = true;   // each coarser area is cut away under the finer one
   renderer.setClearColor(new THREE.Color(getComputedStyle(document.documentElement).getPropertyValue("--map").trim()));
   $("scene").appendChild(renderer.domElement);
   const scene = new THREE.Scene();
@@ -654,6 +755,10 @@ async function init3d() {
   const controls = new addons.OrbitControls(camera, renderer.domElement);
   controls.maxPolarAngle = Math.PI / 2;   // not from below
   controls.addEventListener("change", draw3d);
+  controls.addEventListener("change", () => {
+    clearTimeout(scene3d.refineTimer);
+    scene3d.refineTimer = setTimeout(refine3d, SCENE.refine.after);
+  });
   Object.assign(scene3d, { three: THREE, renderer, scene, camera, controls });
   new ResizeObserver(size3d).observe($("scene"));
 }
@@ -684,7 +789,7 @@ function look3d(fromAbove) {
   if (!scene3d.on || !scene3d.camera) return;
   const turn = map.getView().getRotation();   // the map's "up" is (-sin, cos) of this in its projection
   const tilt = (fromAbove ? 89.9 : SCENE.tilt) * Math.PI / 180;
-  const distance = 1.9 * SCENE.width;
+  const distance = SCENE.distance * SCENE.width;
   scene3d.controls.target.set(0, 0, 0);
   scene3d.camera.position.set(
     Math.sin(turn) * distance * Math.cos(tilt), distance * Math.sin(tilt), Math.cos(turn) * distance * Math.cos(tilt));
@@ -694,26 +799,59 @@ function look3d(fromAbove) {
 
 function exaggerate() {
   $("exagValue").textContent = $("exag").value;
-  for (const mesh of Object.values(scene3d.meshes)) mesh.scale.y = Number($("exag").value);
+  place3d();
   draw3d();
+}
+
+// Put the sets of meshes in the scene. The first is the area read, in the scene's own frame; each
+// of the others is a larger area around it, read as coarsely, scaled and moved into the same
+// frame, with the part under the next finer one cut away, a hair inside its edge so that no gap
+// opens between the two.
+function place3d() {
+  const exaggeration = Number($("exag").value);
+  const { sets, three: THREE } = scene3d;
+  if (!sets.length) return;
+  const frame = sets[0].frame;
+  sets.forEach((set, i) => {
+    const k = frame.perMetre / set.frame.perMetre;
+    set.group.scale.set(k, exaggeration * k, k);
+    set.group.position.set((set.frame.x - frame.x) * frame.perMetre, 0, -(set.frame.y - frame.y) * frame.perMetre);
+    if (!i) return;
+    const finer = sets[i - 1], scale = frame.perMetre / finer.frame.perMetre;
+    const cx = (finer.frame.x - frame.x) * frame.perMetre, cz = -(finer.frame.y - frame.y) * frame.perMetre;
+    const halfX = 0.499 * SCENE.width * scale, halfZ = 0.499 * finer.depth * scale;
+    // A point inside all four planes, that is over the finer area, is cut away.
+    const planes = [
+      new THREE.Plane(new THREE.Vector3(1, 0, 0), -(cx + halfX)), new THREE.Plane(new THREE.Vector3(-1, 0, 0), cx - halfX),
+      new THREE.Plane(new THREE.Vector3(0, 0, 1), -(cz + halfZ)), new THREE.Plane(new THREE.Vector3(0, 0, -1), cz - halfZ),
+    ];
+    for (const [key, mesh] of Object.entries(set.meshes)) {
+      if (key === "flow") { mesh.visible = false; continue; }   // the flow is drawn over the area read only
+      Object.assign(mesh.material, { clippingPlanes: planes, clipIntersection: true, needsUpdate: true });
+    }
+  });
 }
 
 // The bed and the surface are the ground and always drawn opaque; the layers over them can be faded.
 const isGround = (panel) => panel.key === "bed" || panel.key === "surface";
 
 function fade3d(panel) {
-  const mesh = scene3d.meshes[panel.key];
-  if (mesh && !isGround(panel)) { mesh.material.opacity = panel.opacity(); draw3d(); }
+  if (isGround(panel)) return;
+  for (const set of scene3d.sets) {
+    const mesh = set.meshes[panel.key];
+    if (mesh) mesh.material.opacity = panel.opacity();
+  }
+  draw3d();
 }
 
-function clear3d() {
-  for (const mesh of Object.values(scene3d.meshes)) {
-    scene3d.scene.remove(mesh);
+function dispose3d(set) {
+  if (!set) return;
+  scene3d.scene.remove(set.group);
+  for (const mesh of Object.values(set.meshes)) {
     mesh.geometry.dispose();
     if (mesh.material.map) mesh.material.map.dispose();
     mesh.material.dispose();
   }
-  scene3d.meshes = {};
 }
 
 // Build the terrain again, shortly after the last change: several layers usually change together.
@@ -723,20 +861,89 @@ function build3d() {
   scene3d.timer = setTimeout(rebuild3d, 150);
 }
 
-async function rebuild3d() {
+// Where a point of the scene is on the map, and back: [x, y] in the map's projection and a height
+// above it in metres (times the vertical exaggeration), for a frame of rebuild3d.
+const toMap = (frame, v) => [frame.x + v.x / frame.perMetre, frame.y - v.z / frame.perMetre, v.y / frame.perMetre];
+const toScene = (frame, [x, y, h], v) => v.set((x - frame.x) * frame.perMetre, h * frame.perMetre,
+  -(y - frame.y) * frame.perMetre);
+
+// Read the terrain and the layers' images for an area (by default the one read last, or the
+// map's when that has moved) and show them. Keeps the camera where it is on the ground unless
+// the area is new to the view, which is then looked at afresh. Around an area smaller than the
+// map's, larger areas are shown too, each `ring` times as wide, up to the map's whole area, so
+// that the view does not end at the edge of the detail. When only the area read has moved, those
+// already read are kept.
+async function rebuild3d(area = null) {
   if (!scene3d.on) return;
   const mine = ++scene3d.request;
-  const THREE = scene3d.three;
-  const box = map.getView().calculateExtent(map.getSize());
   const crs = viewCrs();
+  const shownMap = [...map.getView().calculateExtent(map.getSize()), crs];
+  const mapMoved = !scene3d.home || shownMap.join() !== scene3d.home.join();
+  if (mapMoved) scene3d.home = shownMap;
+  const homeBox = shownMap.slice(0, 4);
+  const box = area || (mapMoved || !scene3d.area ? homeBox : scene3d.area);
+  const boxes = [box];
+  const homeWidth = homeBox[2] - homeBox[0];
+  for (let width = (box[2] - box[0]) * SCENE.refine.ring; 2 * width < homeWidth; width *= SCENE.refine.ring) {
+    const [x, y] = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2], half = width / 2;
+    const aspect = (box[3] - box[1]) / (box[2] - box[0]);
+    boxes.push([x - half, y - half * aspect, x + half, y + half * aspect]);
+  }
+  if (box[2] - box[0] < homeWidth) boxes.push(homeBox);
+  const reusable = area && !mapMoved ? scene3d.sets : [];
+  const kept = boxes.map((b, i) => (i && reusable.find((set) => set.box.join() === b.join())) || null);
+  set3dStatus(area ? "Reading the terrain in more detail…" : "Reading the terrain…");
+  // The area itself first, shown as soon as it is in with the larger areas already read; the
+  // others, coarser, are read after it and slipped in as they come.
+  const detail = await read3d(box, crs, mine);
+  const current = () => mine === scene3d.request && scene3d.on;
+  if (!current() || !detail) { dispose3d(detail); return; }
+  const sets = [detail, ...kept.slice(1).filter(Boolean)];
+  for (const set of scene3d.sets) if (!sets.includes(set)) dispose3d(set);
+  sets.forEach((set) => scene3d.scene.add(set.group));
+  const oldFrame = scene3d.frame;
+  Object.assign(scene3d, { detail, sets, meshes: detail.meshes, area: box, frame: detail.frame });
+  place3d();
+  if (!detail.shown) set3dStatus("Switch a layer on to see it here.");
+  else if (!detail.failed) set3dStatus(detail.terrain ? "" : "No terrain here: the layers are drawn flat.");
+  // The camera stays over the same ground when the area is read again around it; a new area of
+  // the map, or the first one, is looked at afresh.
+  if (oldFrame && !mapMoved) {
+    const { camera, controls } = scene3d;
+    toScene(detail.frame, toMap(oldFrame, camera.position), camera.position);
+    toScene(detail.frame, toMap(oldFrame, controls.target), controls.target);
+    controls.update();
+  } else {
+    look3d(false);
+  }
+  if (flow.lines || flow.animate) loadFlow();   // the flow of the area now read
+  draw3d();
+  await Promise.all(boxes.map(async (b, i) => {
+    if (!i || kept[i]) return;
+    const set = await read3d(b, crs, mine, SCENE.refine.coarser);
+    if (!set || !current()) { dispose3d(set); return; }
+    set.box = b;
+    scene3d.scene.add(set.group);
+    // In order of size, the finer first.
+    scene3d.sets = [...scene3d.sets, set].sort((p, q) => (p.box[2] - p.box[0]) - (q.box[2] - q.box[0]));
+    place3d();
+    draw3d();
+  }));
+}
+
+// The meshes for one area, in a group of their own: the bed, the surface, every other layer shown
+// laid over the surface, the glacier outlines switched on, and an image for the flow of the ice.
+// Null, with nothing kept, when a newer request has started meanwhile.
+async function read3d(box, crs, mine, coarser = 1) {
+  const THREE = scene3d.three;
   const aspect = (box[3] - box[1]) / (box[2] - box[0]);
   const across = (longest) => aspect <= 1 ? [longest, Math.max(2, Math.round(longest * aspect))]
     : [Math.max(2, Math.round(longest / aspect)), longest];
   const [columns, rows] = across(SCENE.cells);
-  const [pixelsX, pixelsY] = across(SCENE.pixels);
+  const [pixelsX, pixelsY] = across(Math.round(SCENE.pixels / coarser));
   const where = { bbox: box.join(","), crs };
 
-  // The heights of a layer over the view; null where it has none to give.
+  // The heights of a layer over the area; null where it has none to give.
   const heights = async (panel) => {
     if (!panel) return null;
     try {
@@ -749,9 +956,63 @@ async function rebuild3d() {
   };
   const byKey = (key) => panels.find((panel) => panel.key === key);
   const shown = panels.filter((panel) => panel.isOn() && panel.image.getVisible());
-  set3dStatus("Reading the terrain…");
-  const [surface, bed] = await Promise.all([heights(byKey("surface")), heights(byKey("bed"))]);
-  if (mine !== scene3d.request || !scene3d.on) return;
+  // The bed first, then the surface, then whatever else is shown, laid over the surface.
+  const order = (panel) => (panel.key === "bed" ? 0 : panel.key === "surface" ? 1 : 2 + panels.indexOf(panel));
+  const layers = [...shown].sort((a, b) => order(a) - order(b));
+  const loader = new THREE.TextureLoader();
+  // Height layers come shaded, pixel by pixel: much finer relief than the mesh's own lighting.
+  const image = (panel) => loader.loadAsync("/api/render?" + new URLSearchParams({
+    ...panel.source.getParams(), ...where, width: pixelsX, height: pixelsY, hillshade: SCENE.hillshade,
+  })).catch(() => {
+    if (mine === scene3d.request) set3dStatus(`${panel.title} could not be drawn.`, true);
+    return null;
+  });
+  // The glacier outlines switched on, drawn into one image the size of the layers' and draped
+  // over the surface like them, so that they follow the terrain.
+  const outlines = async () => {
+    const sets = outlineLayers.filter((entry) => entry.layer.getVisible());
+    if (!sets.length) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = pixelsX;
+    canvas.height = pixelsY;
+    const context = canvas.getContext("2d");
+    context.lineJoin = "round";
+    const toPixel = ([x, y]) => [(x - box[0]) / (box[2] - box[0]) * pixelsX, (box[3] - y) / (box[3] - box[1]) * pixelsY];
+    let drawn = 0;
+    for (const entry of sets) {
+      try {
+        const response = await fetch("/api/outlines?" + new URLSearchParams({ kind: entry.kind, ...where }));
+        if (!response.ok) continue;
+        context.strokeStyle = OUTLINE_COLOURS[entry.kind] || "#111111";
+        context.lineWidth = (entry.kind === "complexes" ? 1.6 : 1) * SCENE.pixels / 1024;
+        context.beginPath();
+        for (const feature of (await response.json()).features) {
+          const geometry = feature.geometry;
+          if (!geometry) continue;
+          // Outlines come as lines (their borders); polygons are taken too, by their rings.
+          const lines = {
+            LineString: [geometry.coordinates],
+            MultiLineString: geometry.coordinates,
+            Polygon: geometry.coordinates,
+            MultiPolygon: geometry.coordinates.flat(),
+          }[geometry.type] || [];
+          for (const ring of lines) {
+            ring.forEach((point, i) => context[i ? "lineTo" : "moveTo"](...toPixel(point)));
+            drawn++;
+          }
+        }
+        context.stroke();
+      } catch (error) { /* a set that cannot be read is left out */ }
+    }
+    return drawn ? new THREE.CanvasTexture(canvas) : null;
+  };
+  // Everything is read before anything is replaced, so the view never goes blank meanwhile.
+  const [surface, bed, lines, ...textures] = await Promise.all(
+    [heights(byKey("surface")), heights(byKey("bed")), outlines(), ...layers.map(image)]);
+  if (mine !== scene3d.request || !scene3d.on) {
+    [lines, ...textures].forEach((texture) => texture && texture.dispose());
+    return null;
+  }
 
   const perMetre = SCENE.width / (box[2] - box[0]);
   const terrain = (grid) => {
@@ -764,41 +1025,171 @@ async function rebuild3d() {
     }
     return geometry;
   };
-  clear3d();
-  let loading = 0;
-  const loader = new THREE.TextureLoader();
-  // The bed first, then the surface, then whatever else is shown, laid over the surface.
-  const order = (panel) => (panel.key === "bed" ? 0 : panel.key === "surface" ? 1 : 2 + panels.indexOf(panel));
-  for (const panel of [...shown].sort((a, b) => order(a) - order(b))) {
-    // Height layers come shaded, pixel by pixel: much finer relief than the mesh's own lighting.
-    const query = new URLSearchParams({ ...panel.source.getParams(), ...where, width: pixelsX, height: pixelsY,
-      hillshade: SCENE.hillshade });
-    loading++;
-    const texture = loader.load("/api/render?" + query, () => {
-      if (--loading === 0 && mine === scene3d.request) {
-        set3dStatus(surface || bed ? "" : "No terrain here: the layers are drawn flat.");
-      }
-      draw3d();
-    }, undefined, () => { if (mine === scene3d.request) set3dStatus(`${panel.title} could not be drawn.`, true); });
+  const set = {
+    group: new THREE.Group(), meshes: {}, failed: false, shown: shown.length > 0, terrain: !!(surface || bed),
+    frame: { x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, perMetre }, depth: SCENE.width * aspect, box,
+  };
+  const add = (key, mesh, rank) => {
+    mesh.renderOrder = rank;
+    set.group.add(mesh);
+    set.meshes[key] = mesh;
+  };
+  // A layer laid over the surface shares its heights: each is lifted a little toward the camera.
+  const draped = (texture, rank) => new THREE.MeshBasicMaterial({
+    map: texture, transparent: true, alphaTest: 0.02, side: THREE.DoubleSide, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -2 * rank, polygonOffsetUnits: -2 * rank,
+  });
+  layers.forEach((panel, i) => {
+    const texture = textures[i];
+    if (!texture) { set.failed = true; return; }
     texture.colorSpace = THREE.SRGBColorSpace;
     texture.anisotropy = scene3d.renderer.capabilities.getMaxAnisotropy();   // sharp where the view is oblique
     const ground = isGround(panel);
     const material = new THREE.MeshLambertMaterial({
       map: texture, transparent: !ground, opacity: ground ? 1 : panel.opacity(), alphaTest: 0.02,
       side: THREE.DoubleSide,
-      // Layers laid over the surface share its heights: lift each a little toward the camera.
       polygonOffset: order(panel) > 1, polygonOffsetFactor: -2 * order(panel), polygonOffsetUnits: -2 * order(panel),
     });
-    const mesh = new THREE.Mesh(terrain(panel.key === "bed" ? bed : surface), material);
-    mesh.renderOrder = order(panel);
-    mesh.scale.y = Number($("exag").value);
-    scene3d.scene.add(mesh);
-    scene3d.meshes[panel.key] = mesh;
+    add(panel.key, new THREE.Mesh(terrain(panel.key === "bed" ? bed : surface), material), order(panel));
+  });
+  const top = 2 + panels.length;   // above every layer
+  if (lines) {
+    lines.colorSpace = THREE.SRGBColorSpace;
+    lines.anisotropy = scene3d.renderer.capabilities.getMaxAnisotropy();
+    add("outlines", new THREE.Mesh(terrain(surface), draped(lines, top)), top);
   }
-  if (!shown.length) set3dStatus("Switch a layer on to see it here.");
-  // A new area is looked at afresh; a change of layers keeps the camera where it is.
-  if (scene3d.box !== where.bbox + crs) { scene3d.box = where.bbox + crs; look3d(false); }
-  draw3d();
+  // The flow of the ice, painted afresh each frame by drawFlow3d.
+  const canvas = document.createElement("canvas");
+  [canvas.width, canvas.height] = across(FLOW.pixels3d);
+  const painted = new THREE.CanvasTexture(canvas);
+  painted.anisotropy = scene3d.renderer.capabilities.getMaxAnisotropy();
+  add("flow", new THREE.Mesh(terrain(surface), draped(painted, top + 1)), top + 1);
+  set.meshes.flow.visible = false;
+  return set;
+}
+
+// Read the terrain again around what the camera looks at, when it looks at a much smaller or
+// larger area than the one read, or toward its edge, so that the detail follows the zoom.
+function refine3d() {
+  if (!scene3d.on || !scene3d.frame || !scene3d.area) return;
+  const { camera, controls, frame, area, three: THREE } = scene3d;
+  const { zoom, smallest, largest } = SCENE.refine;
+  // The camera turns about, and zooms toward, a point that starts at sea level, below the terrain:
+  // move it to where the middle of the view meets the terrain, along the same line of sight so
+  // that the view does not move. The area is read around that point, which is what is seen.
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2(0, 0), camera);
+  const ground = scene3d.meshes.surface || scene3d.meshes.bed || Object.values(scene3d.meshes)[0];
+  const hit = ground && ray.intersectObject(ground)[0];
+  const seenAt = hit ? hit.point : ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0),
+    new THREE.Vector3());
+  if (!seenAt) return;   // looking above the horizon
+  if (seenAt.distanceTo(controls.target) > 1e-6 * SCENE.width) {
+    controls.target.copy(seenAt);
+    controls.update();   // the view is unchanged: the new target is on the old line of sight
+  }
+  // The width of the area the camera would start from at its distance, in metres.
+  const distance = camera.position.distanceTo(controls.target);
+  const seen = distance / SCENE.distance / frame.perMetre;
+  const width = area[2] - area[0];
+  const aspect = (area[3] - area[1]) / width;
+  const home = scene3d.home[2] - scene3d.home[0];
+  const wanted = Math.min(Math.max(seen, smallest), largest * home);
+  const [x, y] = toMap(frame, controls.target);
+  const offCentre = Math.abs(x - frame.x) > width / 4 || Math.abs(y - frame.y) > width * aspect / 4;
+  const ratio = wanted / width;
+  if (!offCentre && ratio > 1 / zoom && ratio < zoom) return;
+  rebuild3d([x - wanted / 2, y - wanted * aspect / 2, x + wanted / 2, y + wanted * aspect / 2]);
+}
+
+// Moving the view with the buttons at the lower right or the keyboard, for as long as they are
+// held. Moves are along the ground, in the direction the camera faces, at a speed in proportion
+// to how far the camera is from what it looks at; turning goes round that point.
+const NAV = {
+  speed: 0.6,                 // view distances per second, forward, back and sideways
+  turn: 60,                   // degrees per second
+  zoom: 1.0,                  // the distance shrinks or grows by e^(zoom) per second
+  keys: {
+    KeyW: "forward", ArrowUp: "forward", KeyS: "back", ArrowDown: "back",
+    KeyA: "left", ArrowLeft: "left", KeyD: "right", ArrowRight: "right",
+    KeyQ: "turnLeft", KeyE: "turnRight",
+    KeyZ: "zoomIn", KeyI: "zoomIn", Equal: "zoomIn", NumpadAdd: "zoomIn",
+    KeyX: "zoomOut", KeyO: "zoomOut", Minus: "zoomOut", NumpadSubtract: "zoomOut",
+  },
+};
+const nav3d = { held: new Set(), last: null };
+
+function navigate3d(time) {
+  if (!scene3d.on || !nav3d.held.size) { nav3d.last = null; return; }
+  const seconds = nav3d.last === null ? 1 / 60 : Math.min((time - nav3d.last) / 1000, 0.1);
+  nav3d.last = time;
+  const THREE = scene3d.three;
+  const { camera, controls } = scene3d;
+  const offset = camera.position.clone().sub(controls.target);   // from the point looked at to the camera
+  const ahead = offset.clone().negate().setY(0);
+  // Looking straight down, ahead is the top of the screen.
+  if (ahead.lengthSq() < 1e-12 * offset.lengthSq()) ahead.set(0, 1, 0).applyQuaternion(camera.quaternion).setY(0);
+  ahead.normalize();
+  const side = new THREE.Vector3().crossVectors(ahead, new THREE.Vector3(0, 1, 0));   // to the right
+  const step = NAV.speed * offset.length() * seconds;
+  const shift = new THREE.Vector3();
+  const held = nav3d.held;
+  if (held.has("forward")) shift.addScaledVector(ahead, step);
+  if (held.has("back")) shift.addScaledVector(ahead, -step);
+  if (held.has("right")) shift.addScaledVector(side, step);
+  if (held.has("left")) shift.addScaledVector(side, -step);
+  // Turning left moves the camera to the right round the point looked at (counter-clockwise from above).
+  const turn = (held.has("turnLeft") ? 1 : 0) + (held.has("turnRight") ? -1 : 0);
+  if (turn) offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), turn * NAV.turn * Math.PI / 180 * seconds);
+  const zoom = (held.has("zoomIn") ? -1 : 0) + (held.has("zoomOut") ? 1 : 0);
+  if (zoom) {
+    const length = offset.length() * Math.exp(zoom * NAV.zoom * seconds);
+    offset.setLength(Math.min(Math.max(length, controls.minDistance), controls.maxDistance, 15 * SCENE.width));
+  }
+  controls.target.add(shift);
+  camera.position.copy(controls.target).add(offset);
+  controls.update();   // draws, and reads the terrain again once the view is still
+  requestAnimationFrame(navigate3d);
+}
+
+function hold3d(move, on) {
+  const before = nav3d.held.size;
+  if (on) nav3d.held.add(move); else nav3d.held.delete(move);
+  document.querySelectorAll(`#nav3d [data-move="${move}"]`).forEach((b) => b.classList.toggle("held", on));
+  if (!before && nav3d.held.size) requestAnimationFrame(navigate3d);
+}
+
+function wireNav3d() {
+  for (const button of document.querySelectorAll("#nav3d button")) {
+    const move = button.dataset.move;
+    button.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      button.setPointerCapture(event.pointerId);
+      hold3d(move, true);
+    });
+    for (const end of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      button.addEventListener(end, () => hold3d(move, false));
+    }
+    button.addEventListener("keydown", (event) => {   // Space or Enter on a focused button: one short move
+      if (event.key !== " " && event.key !== "Enter") return;
+      event.preventDefault();
+      hold3d(move, true);
+      setTimeout(() => hold3d(move, false), 150);
+    });
+  }
+  const typing = (event) => event.target instanceof Element
+    && event.target.closest("input, select, textarea, [contenteditable]");
+  document.addEventListener("keydown", (event) => {
+    const move = NAV.keys[event.code];
+    if (!scene3d.on || !move || typing(event) || event.metaKey || event.ctrlKey || event.altKey) return;
+    event.preventDefault();
+    hold3d(move, true);
+  });
+  document.addEventListener("keyup", (event) => {
+    const move = NAV.keys[event.code];
+    if (move) hold3d(move, false);
+  });
+  window.addEventListener("blur", () => [...nav3d.held].forEach((move) => hold3d(move, false)));
 }
 
 async function show3d(on) {
@@ -816,7 +1207,14 @@ async function show3d(on) {
   $("scene").style.display = on ? "block" : "none";
   $("flow").style.display = on ? "none" : "";
   $("viewOptions").classList.toggle("on", on);
-  if (!on) { set3dStatus(""); scene3d.box = ""; return; }
+  $("nav3d").classList.toggle("on", on);
+  if (!on) { [...nav3d.held].forEach((move) => hold3d(move, false)); }
+  if (!on) {
+    set3dStatus("");
+    Object.assign(scene3d, { home: null, area: null, frame: null });
+    loadFlow();   // the flow of the map's view again
+    return;
+  }
   size3d();
   rebuild3d();
 }
@@ -922,9 +1320,24 @@ async function start() {
     meridians[code] = Number((definition.match(/\+lon_0=(-?[\d.]+)/) || [0, 0])[1]);
   }
 
-  // The Layers list, in the order the layers are stacked on the map (first at the bottom).
+  // The layers, in the order they are stacked on the map (first at the bottom). The Layers list
+  // follows that order, except that the glacier surface is listed above the surface elevation and
+  // the elevation change right below CARRA2.
   const of = (dataset) => catalog.layers.filter((layer) => layer.dataset === dataset);
   const described = (layer) => `${layer.long_name} (${layer.variable})`;
+  // The elevation change has a layer of its own, which follows the "Region" selection like the
+  // surface elevation: one entry per variable, read from the region shown. ITS_LIVE has its own
+  // layer too, so its copies among the planning rasters are left out.
+  const ELEVATION_CHANGE = ["dh", "dh_err"];
+  const planning = of("s4f_planning");
+  const elevationChange = ELEVATION_CHANGE.map((variable) => {
+    const found = planning.filter((layer) => layer.variable === variable);
+    if (!found.length) return null;
+    const regions = Object.fromEntries(found.map((layer) => [layer.region, layer.region]));
+    return { ...found[0], id: `elevation_change:${variable}`, region: "", regions };
+  }).filter(Boolean);
+  const otherPlanning = planning.filter((layer) =>
+    !ELEVATION_CHANGE.includes(layer.variable) && !layer.variable.startsWith("its_live"));
   const entries = [
     { key: "carra2", title: "CARRA2", layers: of("carra2"), name: described,
       group: (l) => `${l.frequency}, ${l.level_type === "pressure" ? "pressure levels" : "single level"}` },
@@ -939,7 +1352,8 @@ async function start() {
       } },
     { key: "glaciers", title: "Glacier surface", layers: of("surface_clipped"), name: described, group: () => "",
       on: true },
-    { key: "planning", title: "Planning rasters", layers: of("s4f_planning"), name: described,
+    { key: "dh", title: "Elevation change", layers: elevationChange, name: described, group: () => "" },
+    { key: "planning", title: "Planning rasters", layers: otherPlanning, name: described,
       group: (l) => `${l.region}, ${l.product}` },
     { key: "its_live", title: "Ice velocity (ITS_LIVE)", layers: of("its_live"), name: described,
       group: () => "", on: true,
@@ -963,6 +1377,11 @@ async function start() {
   // them (no planning rasters, no network), the first layer there is.
   if (!entries.some((entry) => entry.on)) entries[0].on = true;
   panels = entries.map(makePanel);
+  const listed = (key) => panels.find((panel) => panel.key === key);
+  if (listed("glaciers") && listed("surface")) $("panels").insertBefore(listed("glaciers").root, listed("surface").root);
+  // The elevation change is drawn over the surface and the glaciers, but listed right below CARRA2.
+  const first = listed("glaciers") || listed("surface");
+  if (listed("dh") && first) $("panels").insertBefore(listed("dh").root, first.root);
 
   const base = new ol.layer.Tile({ source: new ol.source.OSM(), opacity: 0.6 });
 
@@ -1000,7 +1419,7 @@ async function start() {
     row.className = "check";
     row.style.marginTop = "6px";
     row.innerHTML = `<input type="checkbox"> <span style="display:inline-block;width:14px;border-top:2px solid ${colour};margin-right:4px;vertical-align:middle"></span>${label}`;
-    row.firstChild.onchange = (event) => { entry.layer.setVisible(event.target.checked); entry.load(); };
+    row.firstChild.onchange = (event) => { entry.layer.setVisible(event.target.checked); entry.load(); build3d(); };
     $("outlineChecks").appendChild(row);
     return entry;
   });
@@ -1014,9 +1433,11 @@ async function start() {
       radius: 6, stroke: new ol.style.Stroke({ color: "#fff", width: 2 }), fill: new ol.style.Fill({ color: "#d1242f" }) }) }),
   });
 
+  relief = makeRelief();
   map = new ol.Map({
     target: "map",
-    layers: [base, ...panels.map((panel) => panel.image), ...outlineLayers.map((o) => o.layer).reverse(), markerLayer],
+    layers: [base, ...panels.map((panel) => panel.image), relief.layer, ...outlineLayers.map((o) => o.layer).reverse(),
+      markerLayer],
     view: null,
   });
   gridExtent = catalog.extent;
@@ -1042,18 +1463,25 @@ async function start() {
 
   $("region").onchange = () => { showRegion(); panels.forEach((panel) => panel.refresh()); };
   $("view3d").onchange = () => show3d($("view3d").checked);
+  wireNav3d();
   $("exag").oninput = exaggerate;
   $("topView").onclick = () => look3d(true);
   $("resetView").onclick = () => {
     $("exag").value = SCENE.exaggeration;
     exaggerate();
-    look3d(false);
+    // Back to the map's area as well, read as it was when the view was switched on.
+    Object.assign(scene3d, { area: null, frame: null });
+    if (scene3d.home) scene3d.home = null;
+    rebuild3d();
   };
   $("basemap").onchange = () => base.setVisible($("basemap").checked);
+  $("relief").onchange = updateRelief;
   $("cclose").onclick = () => { $("chart").style.display = "none"; state.clicked = null; marker.setGeometry(null); };
 
   setStatus("");
   panels.forEach((panel) => panel.onLayerChange());
+  // The page opens in the 3D view (the switch starts on); it falls back to the map without WebGL.
+  if ($("view3d").checked) show3d(true);
 }
 
 start().catch((error) => setStatus(error.message, true));
