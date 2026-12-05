@@ -24,6 +24,8 @@ The endpoints:
     Glacier complex or glacier outlines in a bounding box, as GeoJSON in the map projection.
 ``/api/flow``
     ITS_LIVE velocity vectors over a bounding box, along the map's axes, for flow lines.
+``/api/heights``
+    A static raster over a bounding box as numbers: the terrain of the 3-D view.
 ``/api/colorbar``
     PNG strip of a colour map, for the legend.
 """
@@ -810,7 +812,8 @@ def create_app(db: str | Path | None = None) -> Starlette:
         Returns
         -------
         callable
-            The handler, answering 404 for data that is not there and 400 for a bad request.
+            The handler, answering 404 for data that is not there, 400 for a bad request
+            and 500 with the message for any other failure.
         """
 
         def wrapped(request: Request) -> Response:
@@ -833,6 +836,10 @@ def create_app(db: str | Path | None = None) -> Starlette:
                 return JSONResponse({"error": str(error)}, status_code=404)
             except (AttributeError, KeyError, TypeError, ValueError) as error:
                 return JSONResponse({"error": f"bad request: {error}"}, status_code=400)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                # A file that cannot be read, say: the page shows the message instead of failing to parse the answer.
+                logger.exception("%s failed", request.url.path)
+                return JSONResponse({"error": f"{type(error).__name__}: {error}"}, status_code=500)
 
         return wrapped
 
@@ -902,7 +909,7 @@ def create_app(db: str | Path | None = None) -> Starlette:
             The asset record; None if the request is about a CARRA2 field.
         """
         dataset = param(request, "dataset")
-        if dataset not in (s4f_planning.NAME, rasters.ITS_LIVE):
+        if dataset not in (s4f_planning.NAME, rasters.ITS_LIVE, rasters.SURFACE, rasters.BED):
             return None
         return viewer.rasters.asset(
             param(request, "region"), param(request, "product"), param(request, "variable"), dataset=dataset
@@ -1121,6 +1128,42 @@ def create_app(db: str | Path | None = None) -> Starlette:
             headers={"Cache-Control": "max-age=3600"},
         )
 
+    def heights(request: Request) -> Response:
+        """
+        Serve ``/api/heights``.
+
+        Parameters
+        ----------
+        request : starlette.requests.Request
+            The request.
+
+        Returns
+        -------
+        starlette.responses.Response
+            A static raster over a bounding box as numbers, for the 3-D view:
+            ``width``, ``height``, ``bbox`` and ``values`` (base64 of
+            little-endian float32, row by row from the top, NaN where there is
+            no value), as JSON.
+        """
+        import base64  # pylint: disable=import-outside-toplevel
+
+        asset = planning(request)
+        bbox = box(request)
+        if asset is None or bbox is None:
+            raise ValueError("dataset and bbox are required")
+        width = min(int(required(request, "width", "256")), MAX_FLOW_PIXELS)
+        height = min(int(required(request, "height", "256")), MAX_FLOW_PIXELS)
+        values = viewer.rasters.image(asset, bbox, view_crs(request), width, height)
+        return JSONResponse(
+            {
+                "width": width,
+                "height": height,
+                "bbox": list(bbox),
+                "values": base64.b64encode(values.astype("<f4").tobytes()).decode("ascii"),
+            },
+            headers={"Cache-Control": "max-age=3600"},
+        )
+
     def colorbar(request: Request) -> Response:
         """
         Serve ``/api/colorbar``.
@@ -1167,6 +1210,7 @@ def create_app(db: str | Path | None = None) -> Starlette:
             Route("/api/point", guarded(point)),
             Route("/api/outlines", guarded(outlines)),
             Route("/api/flow", guarded(flow)),
+            Route("/api/heights", guarded(heights)),
             Route("/api/colorbar", guarded(colorbar)),
             Mount("/static", StaticFiles(directory=STATIC)),
         ]

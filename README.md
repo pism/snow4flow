@@ -123,13 +123,25 @@ product; picking one moves the map to its region. They are read through the file
 a whole region draws in a second or two and a close-up almost at once. Clicking a static layer
 states its value at that point. Zero ice thickness is left clear.
 
+The surface elevation of the planning runs is a layer of its own, in `cmg.aktopo` colours from 0 to 3500 m: it shows
+the region picked under "Region", or every region on the whole-domain map. So is the basal
+topography, in `cmg.akbathtopo` colours from -2000 to 3500 m, with a choice of the ice-thickness product it was made
+with (Maffezzoli or Frank, as far as they are catalogued).
+
+"3D view", under "View", shows the area on the map as terrain: the basal topography, the surface
+elevation on top of it, and the other layers shown laid over the surface. Drag to turn it,
+right-drag to move, scroll to zoom; the slider sets the vertical exaggeration, "Top view" looks
+straight down and "Reset view" goes back to where it started. It needs WebGL, and fetches three.js
+from a CDN the first time it is switched on.
+
 ITS_LIVE ice velocity (120 m mosaics, v2.1) for Alaska, Arctic Canada North and Svalbard is one layer:
 speed, its error, and the x and y components with their errors. It is not in the catalog: the server
 reads the mosaics from ITS_LIVE's bucket on AWS as the view reaches them, so it needs a network
 connection and is left out when the bucket cannot be reached. Values are shown only where ITS_LIVE's
 own land-ice mask has ice; the speed starts in `cmg.speed` colours from 10 to 1000 m/yr.
 
-The side panel lists the layers: CARRA2, ice velocity and planning rasters. Each has a switch and,
+The side panel lists the layers: CARRA2, surface elevation, basal topography, planning rasters and ice
+velocity. Each has a switch and,
 when on, its own variable, colours, colour range and opacity. They are drawn on top of each other,
 and a click reads all that are shown.
 

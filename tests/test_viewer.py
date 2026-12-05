@@ -408,8 +408,8 @@ def test_planning_rasters_are_layers_drawn_north_up(cache, tmp_path):
     """
     db = tmp_path / "snow4flow.db"
     runs = tmp_path / "ingest"
-    write_product(runs / "maffezzoli", "bed", 10.0)  # stored south-up: 10 in the south, 15 in the north
-    write_product(runs / "frank", "bed", 110.0, south_up=False)
+    write_product(runs / "maffezzoli", "thickness", 10.0)  # stored south-up: 10 in the south, 15 in the north
+    write_product(runs / "frank", "thickness", 110.0, south_up=False)
     write_product(runs / "frank", "dh", -3.0)
     with Catalog(db) as catalog:
         carra2.ingest(catalog, cache)
@@ -418,17 +418,22 @@ def test_planning_rasters_are_layers_drawn_north_up(cache, tmp_path):
 
     layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
     assert "daily:t:pressure" in layers and layers["daily:t:pressure"]["dataset"] == "carra2"
-    bed = layers[f"planning:{REGION}:maffezzoli:bed"]
-    assert (bed["dataset"], bed["region"], bed["product"], bed["crs"]) == (
+    thickness = layers[f"planning:{REGION}:maffezzoli:thickness"]
+    assert (thickness["dataset"], thickness["region"], thickness["product"], thickness["crs"]) == (
         "s4f_planning",
         REGION,
         "maffezzoli",
         "EPSG:5936",
     )
-    assert (bed["frequency"], bed["units"], bed["colormap"], bed["levels"]) == ("static", "m", "terrain", [])
-    assert -180 <= bed["center"][0] <= 180 and 40 < bed["center"][1] < 90
+    assert (thickness["frequency"], thickness["units"], thickness["colormap"], thickness["levels"]) == (
+        "static",
+        "m",
+        "viridis",
+        [],
+    )
+    assert -180 <= thickness["center"][0] <= 180 and 40 < thickness["center"][1] < 90
 
-    which = {"dataset": "s4f_planning", "region": REGION, "product": "maffezzoli", "variable": "bed"}
+    which = {"dataset": "s4f_planning", "region": REGION, "product": "maffezzoli", "variable": "thickness"}
     # The raster's own box (8 x 6 cells of 100 m) plus as much again to its east, in its own projection.
     view = {"crs": "EPSG:5936", "bbox": "1000,2000,2600,2600"}
     info = client.get("/api/field", params={**which, **view}).json()
@@ -609,3 +614,145 @@ def test_fields_on_another_grid_are_layers_too(cache, tmp_path):
     left, bottom, right, top = described["extent"]
     view = {"bbox": f"{left},{bottom},{right},{top}", "width": "64", "height": "64"}
     assert client.get("/api/render", params={**chosen, **view}).status_code == 200
+
+
+def test_a_file_that_cannot_be_read_is_reported_as_json(cache, tmp_path):
+    """
+    Check that a catalogued raster that has gone missing is reported as a JSON error.
+
+    Parameters
+    ----------
+    cache : pathlib.Path
+        The CDS cache directory.
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "bed", 10.0)
+    with Catalog(db) as catalog:
+        carra2.ingest(catalog, cache)
+        s4f_planning.ingest(catalog, runs)
+    for path in runs.rglob("*.tif"):
+        path.unlink()
+    client = TestClient(create_app(db))
+
+    which = {"dataset": "s4f_planning", "region": REGION, "product": "maffezzoli", "variable": "bed"}
+    response = client.get("/api/field", params={**which, "crs": "EPSG:5936", "bbox": "1000,2000,2600,2600"})
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    assert "bed" in response.json()["error"]
+
+
+def test_surface_elevation_is_one_layer_over_the_regions(tmp_path):
+    """
+    Check that the surface elevation is a layer of its own, drawn for one region or for all.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    other = "S4F_target_03"
+    write_product(runs / "frank", "surface", 100.0)
+    write_product(runs / "maffezzoli", "surface", 500.0)  # the same region from a later run by name: not used
+    write_product(runs / "maffezzoli", "surface", 900.0, region=other, crs="EPSG:3413")
+    write_product(runs / "maffezzoli", "dh", -3.0)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
+    assert f"planning:{REGION}:maffezzoli:dh" in layers
+    assert not [name for name in layers if name.startswith("planning:") and name.endswith(":surface")]
+    surface = layers["surface"]
+    assert (surface["dataset"], surface["variable"], surface["colormap"]) == ("surface", "surface", "cmg.aktopo")
+    assert surface["units"] == "m" and sorted(surface["regions"]) == [REGION, other]
+    assert surface["range"] == [0.0, 3500.0]
+
+    # Both test rasters fill the same box of coordinates, each in its own projection.
+    which = {"dataset": "surface", "variable": "surface"}
+    at = {"x": 1400.0, "y": 2300.0}
+    first = client.get("/api/point", params={**which, **at, "region": REGION, "crs": "EPSG:5936"}).json()
+    assert 100.0 <= first["values"][0] <= 105.0
+    second = client.get("/api/point", params={**which, **at, "region": other, "crs": "EPSG:3413"}).json()
+    assert 900.0 <= second["values"][0] <= 905.0
+    # Without a region every raster is tried: the one the point falls on answers.
+    assert client.get("/api/point", params={**which, **at, "crs": "EPSG:3413"}).json()["values"] == second["values"]
+    # A region alone shows nothing of the others.
+    assert client.get("/api/point", params={**which, **at, "region": REGION, "crs": "EPSG:3413"}).json()["values"] == [
+        None
+    ]
+
+    view = {"crs": "EPSG:3413", "bbox": "1000,2000,1800,2600"}
+    info = client.get("/api/field", params={**which, **view}).json()
+    assert info["units"] == "m" and 900.0 <= info["vmin"] < info["vmax"] <= 905.0
+    image = client.get("/api/render", params={**which, **view, "width": 8, "height": 6, "vmin": 900, "vmax": 905})
+    assert (np.asarray(Image.open(io.BytesIO(image.content)))[..., 3] == 255).all()
+    assert client.get("/api/field", params={**which, **view, "region": "S4F_target_07"}).status_code == 404
+
+
+def test_basal_topography_is_one_layer_per_thickness_product(tmp_path):
+    """
+    Check that the basal topography is a layer of its own, read for one ice-thickness product.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "frank", "bed", 100.0)
+    write_product(runs / "maffezzoli", "bed", 500.0)
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    layers = {layer["id"]: layer for layer in client.get("/api/catalog").json()["layers"]}
+    assert not [name for name in layers if name.startswith("planning:")]
+    bed = layers["bed"]
+    assert (bed["dataset"], bed["colormap"], bed["units"]) == ("bed", "cmg.akbathtopo", "m")
+    assert bed["range"] == [-2000.0, 3500.0]
+    assert bed["products"] == ["maffezzoli", "frank"] and list(bed["regions"]) == [REGION]
+
+    which = {"dataset": "bed", "variable": "bed", "x": 1400.0, "y": 2300.0, "crs": "EPSG:5936"}
+    values = {
+        name: client.get("/api/point", params={**which, **more}).json()["values"][0]
+        for name, more in {
+            "default": {},
+            "maffezzoli": {"product": "maffezzoli", "region": REGION},
+            "frank": {"product": "frank"},
+        }.items()
+    }
+    assert 500.0 <= values["default"] <= 505.0  # Maffezzoli unless told otherwise
+    assert values["maffezzoli"] == values["default"] and 100.0 <= values["frank"] <= 105.0
+    assert client.get("/api/point", params={**which, "product": "millan"}).status_code == 404
+
+
+def test_heights_are_a_grid_of_numbers(tmp_path):
+    """
+    Check that ``/api/heights`` sends a static raster over a box, with NaN outside it.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    db = tmp_path / "snow4flow.db"
+    runs = tmp_path / "ingest"
+    write_product(runs / "maffezzoli", "surface", 100.0)  # 100 in the south, 105 in the north
+    with Catalog(db) as catalog:
+        s4f_planning.ingest(catalog, runs)
+    client = TestClient(create_app(db))
+
+    # The raster's own box (8 x 6 cells of 100 m) plus as much again to its east.
+    query = {"dataset": "surface", "variable": "surface", "crs": "EPSG:5936", "bbox": "1000,2000,2600,2600"}
+    grid = client.get("/api/heights", params={**query, "width": 16, "height": 6}).json()
+    assert (grid["width"], grid["height"], grid["bbox"]) == (16, 6, [1000.0, 2000.0, 2600.0, 2600.0])
+    values = np.frombuffer(base64.b64decode(grid["values"]), "<f4").reshape(6, 16)
+    assert np.isfinite(values[:, :8]).all() and np.isnan(values[:, 8:]).all()
+    assert values[0, 0] > values[5, 0] and 100.0 <= values.min(where=np.isfinite(values), initial=np.inf)  # north first
+    assert client.get("/api/heights", params={"dataset": "surface", "variable": "surface"}).status_code == 400

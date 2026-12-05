@@ -27,6 +27,16 @@ logger = logging.getLogger(__name__)
 #: Dataset name of the ITS_LIVE layers.
 ITS_LIVE = "its_live"
 
+#: Name of the surface elevation layer: the planning rasters' ``surface`` of every region, as one layer.
+SURFACE = "surface"
+
+#: Name of the basal topography layer: the planning rasters' ``bed`` of every region, as one
+#: layer per ice-thickness product.
+BED = "bed"
+
+#: Ice-thickness product the basal topography starts with, where it has been catalogued.
+BED_PRODUCT = "maffezzoli"
+
 
 class Remote(TypedDict):
     """
@@ -80,9 +90,9 @@ RETRY_AFTER = 300.0
 
 #: Colour map per variable; anything else gets viridis.
 COLORMAPS = {
-    "surface": "terrain",
-    "surface_clipped": "terrain",
-    "bed": "terrain",
+    "surface": "cmg.aktopo",
+    "surface_clipped": "cmg.aktopo",
+    "bed": "cmg.akbathtopo",
     "thickness": "viridis",
     "dh": "RdBu",
     "dh_err": "magma",
@@ -116,7 +126,7 @@ ITS_LIVE_VARIABLES = {
 }
 
 #: Colour range a variable starts with, in its units; anything else is fitted to the view.
-RANGES = {"v": (10.0, 1000.0), "its_live_v": (10.0, 1000.0)}
+RANGES = {"v": (10.0, 1000.0), "its_live_v": (10.0, 1000.0), "surface": (0.0, 3500.0), "bed": (-2000.0, 3500.0)}
 
 #: Variables coloured around zero.
 SIGNED = ("dh", "its_live_vx", "its_live_vy", "vx", "vy")
@@ -177,6 +187,44 @@ class Rasters:
         with Catalog(self.db, readonly=True) as catalog:
             return catalog.select_assets(dataset=s4f_planning.NAME, **{"region": "*", **filters})
 
+    def mosaic(self, variable: str, region: str | None = None, product: str | None = None) -> list[dict[str, Any]]:
+        """
+        Find the rasters of one variable that together cover the regions, one per region.
+
+        Parameters
+        ----------
+        variable : str
+            Variable name.
+        region : str, optional
+            Region id, to keep that region alone.
+        product : str, optional
+            Ice-thickness product, to keep its runs alone. Without it, where
+            several runs of a region hold the variable, the first product by
+            name is taken: right for the surface, which does not depend on it.
+
+        Returns
+        -------
+        list of dict
+            Asset records, sorted by region.
+        """
+        found: dict[str, dict[str, Any]] = {}
+        for asset in sorted(self._assets(variable=variable), key=lambda a: (a["region_key"], str(a["product"]))):
+            if region in (None, "", asset["region_key"]) and product in (None, "", asset["product"]):
+                found.setdefault(asset["region_key"], asset)
+        return list(found.values())
+
+    def bed_products(self) -> list[str]:
+        """
+        List the ice-thickness products a basal topography has been catalogued for.
+
+        Returns
+        -------
+        list of str
+            Product names, :data:`BED_PRODUCT` first if it is among them.
+        """
+        products = sorted({str(asset["product"]) for asset in self._assets(variable=BED)})
+        return sorted(products, key=lambda name: name != BED_PRODUCT)
+
     def remote_assets(self) -> list[dict[str, Any]]:
         """
         Describe the ITS_LIVE speed mosaics, reading each file's header once.
@@ -222,7 +270,12 @@ class Rasters:
             One layer per region, ice-thickness product and variable, shaped
             like the CARRA2 layers of the viewer's catalog, with ``region``,
             ``product``, the file's ``crs``, its ``center`` (longitude, latitude) and the
-            colour ``range`` it starts with, if it has one.
+            colour ``range`` it starts with, if it has one. The surface elevation
+            and the basal topography are not among them: each is one layer of
+            its own (:data:`SURFACE`, :data:`BED`) over every region that has it,
+            listed under ``regions``; the basal topography also lists the
+            ice-thickness ``products`` it can be shown for. The ITS_LIVE fields
+            follow, one layer each.
         """
         from pyproj import Transformer  # pylint: disable=import-outside-toplevel
 
@@ -231,6 +284,8 @@ class Rasters:
         layers = []
         for asset in self._assets():
             (name,) = asset["variables"]
+            if name in (SURFACE, BED):
+                continue  # shown as one layer over all regions, below
             info = described.get(name, {})
             xmin, ymin, xmax, ymax = asset["bbox"]
             to_geographic = Transformer.from_crs(asset["crs"], "EPSG:4326", always_xy=True)
@@ -257,6 +312,35 @@ class Rasters:
                 }
             )
         layers = sorted(layers, key=lambda layer: (layer["region"], layer["product"] or "", layer["variable"]))
+        products = self.bed_products()
+        for name in (SURFACE, BED):
+            parts = self.mosaic(name)
+            if not parts:
+                continue
+            info = described.get(name, {})
+            layers.append(
+                {
+                    "id": name,
+                    "dataset": name,
+                    "frequency": "static",
+                    "variable": name,
+                    "level_type": "single",
+                    "region": None,  # every region that has it, as one layer
+                    "product": None,
+                    "source_name": name,
+                    "long_name": info.get("long_name") or name,
+                    "units": info.get("units"),
+                    "colormap": COLORMAPS[name],
+                    "range": RANGES.get(name),
+                    "levels": [],
+                    "years": [],
+                    "time_start": None,
+                    "time_end": None,
+                    "crs": parts[0]["crs"],
+                    "regions": {a["region_key"]: a["region_key"] for a in parts},
+                    "products": products if name == BED else [],
+                }
+            )
         remote = self.remote_assets()
         for name, long_name in ITS_LIVE_VARIABLES.items() if remote else ():
             layers.append(
@@ -292,13 +376,15 @@ class Rasters:
         Parameters
         ----------
         region : str
-            Region id. For ITS_LIVE it may be left out, which gives every region as one layer.
+            Region id. For ITS_LIVE, the surface elevation and the basal topography
+            it may be left out, which gives every region as one layer.
         product : str
-            Ice-thickness product of the run.
+            Ice-thickness product of the run. The basal topography takes the first of
+            :meth:`bed_products` if it is left out; the surface elevation does not use it.
         variable : str
             Variable name.
         dataset : str
-            ``s4f_planning`` or :data:`ITS_LIVE`.
+            ``s4f_planning``, :data:`ITS_LIVE`, :data:`SURFACE` or :data:`BED`.
 
         Returns
         -------
@@ -318,6 +404,11 @@ class Rasters:
             ]
             # Several regions are one layer: each is read where the view reaches it.
             found = [{**parts[0], "parts": parts}] if parts else []
+        elif dataset in (SURFACE, BED):
+            if dataset == BED:
+                product = product or next(iter(self.bed_products()), None)
+            parts = self.mosaic(dataset, region, product if dataset == BED else None)
+            found = [{**parts[0], "dataset": dataset, "parts": parts}] if parts else []
         else:
             found = self._assets(region=region or "*", product=product, variable=variable) if variable else []
         if len(found) != 1:
