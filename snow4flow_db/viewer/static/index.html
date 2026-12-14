@@ -100,7 +100,7 @@
     <div id="viewOptions">
       <label>Vertical exaggeration <span id="exagValue">3</span>&times;
         <input id="exag" type="range" min="1" max="50" step="1" value="3"></label>
-      <div class="row"><button id="topView">Top view</button><button id="resetView">Reset view</button></div>
+      <div class="row"><button id="topView">Top view</button><button id="reloadView">Reload</button><button id="resetView">Reset view</button></div>
       <div class="sub">Drag to turn, right-drag to move, scroll to zoom; or hold the buttons at the lower
         right, or the keys W A S D (or the arrows) to move, Q E to turn and Z X to zoom.</div>
     </div>
@@ -872,8 +872,8 @@ const toScene = (frame, [x, y, h], v) => v.set((x - frame.x) * frame.perMetre, h
 // the area is new to the view, which is then looked at afresh. Around an area smaller than the
 // map's, larger areas are shown too, each `ring` times as wide, up to the map's whole area, so
 // that the view does not end at the edge of the detail. When only the area read has moved, those
-// already read are kept.
-async function rebuild3d(area = null) {
+// already read are kept, unless `fresh` asks for every area to be read again.
+async function rebuild3d(area = null, fresh = false) {
   if (!scene3d.on) return;
   const mine = ++scene3d.request;
   const crs = viewCrs();
@@ -890,7 +890,7 @@ async function rebuild3d(area = null) {
     boxes.push([x - half, y - half * aspect, x + half, y + half * aspect]);
   }
   if (box[2] - box[0] < homeWidth) boxes.push(homeBox);
-  const reusable = area && !mapMoved ? scene3d.sets : [];
+  const reusable = area && !mapMoved && !fresh ? scene3d.sets : [];
   const kept = boxes.map((b, i) => (i && reusable.find((set) => set.box.join() === b.join())) || null);
   set3dStatus(area ? "Reading the terrain in more detail…" : "Reading the terrain…");
   // The area itself first, shown as soon as it is in with the larger areas already read; the
@@ -1467,6 +1467,8 @@ async function start() {
   wireNav3d();
   $("exag").oninput = exaggerate;
   $("topView").onclick = () => look3d(true);
+  // The area shown read again, every ring around it too, with the camera kept where it is.
+  $("reloadView").onclick = () => rebuild3d(scene3d.area, true);
   $("resetView").onclick = () => {
     $("exag").value = SCENE.exaggeration;
     exaggerate();
