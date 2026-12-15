@@ -207,6 +207,27 @@ def _text(value: Any) -> str | None:
     return str(value)
 
 
+def month_starts(times: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """
+    Move the time stamps of monthly means to the start of the month they cover.
+
+    The CDS stamps the monthly means of analysed fields at the start of the
+    month, but those of forecast fields (precipitation, snowfall, radiation)
+    twelve hours before it: the January mean is at 12:00 on 31 December.
+
+    Parameters
+    ----------
+    times : pandas.DatetimeIndex
+        Valid times as stored in a monthly file.
+
+    Returns
+    -------
+    pandas.DatetimeIndex
+        Midnight on the first day of each month.
+    """
+    return (times + pd.Timedelta(days=1)).to_period("M").to_timestamp()
+
+
 def scan_header(path: Path) -> dict[str, Any]:
     """
     Read what a CDS CARRA2 file holds, without reading its fields.
@@ -284,6 +305,8 @@ def describe(path: Path, relpath: str, requests: dict[str, tuple[str, dict[str, 
         frequency = "monthly" if np.median(np.diff(times.values)) > np.timedelta64(20, "D") else "daily"
     else:
         frequency = "unknown"
+    if frequency == "monthly":
+        times = month_starts(times)
 
     expected = {"static": None, "daily": 366 if calendar.isleap(year) else 365, "monthly": 12}.get(frequency)
     complete = frequency == "static" or (expected is not None and len(times) == expected)
@@ -330,7 +353,8 @@ def ingest(catalog: Catalog, directory: str | Path, root: str | None = None, pru
     Catalogue the CARRA2 files under a directory, in place.
 
     Only files that are new or whose size or modification time changed are
-    opened. Nothing is copied, moved or modified.
+    opened, and monthly files catalogued before their times were moved to the
+    start of the month. Nothing is copied, moved or modified.
 
     Parameters
     ----------
@@ -360,6 +384,13 @@ def ingest(catalog: Catalog, directory: str | Path, root: str | None = None, pru
     dataset_id = catalog.upsert_dataset(NAME, crs=PROJ, **DESCRIPTION)
     requests = known_requests()
 
+    # Rows from before ``month_starts`` hold the time stamps of the file.
+    outdated = {
+        a["relpath"]
+        for a in catalog.select_assets(dataset=NAME, frequency="monthly", region="*")
+        if a["root"] == root and a["time_start"] and not a["time_start"].endswith("-01T00:00:00")
+    }
+
     counts = {"added": 0, "unchanged": 0, "failed": 0, "removed": 0}
     present = []
     for path in sorted(directory.rglob("_cds_reanalysis-pan-carra*.nc")):
@@ -368,7 +399,7 @@ def ingest(catalog: Catalog, directory: str | Path, root: str | None = None, pru
         relpath = path.relative_to(directory).as_posix()
         present.append(relpath)
         stat = path.stat()
-        if catalog.is_current(root, relpath, stat.st_size, stat.st_mtime_ns):
+        if relpath not in outdated and catalog.is_current(root, relpath, stat.st_size, stat.st_mtime_ns):
             counts["unchanged"] += 1
             continue
         try:
@@ -439,7 +470,7 @@ def coverage(catalog: Catalog, last_year: int | None = None) -> pd.DataFrame:
     return pd.DataFrame([[rows[key].get(y, ".") for y in years] for key in sorted(rows)], index=index, columns=years)
 
 
-def _normalize(ds: xr.Dataset) -> xr.Dataset:
+def _normalize(ds: xr.Dataset, frequency: str | None = None) -> xr.Dataset:
     """
     Give a CDS CARRA2 data set usable coordinates.
 
@@ -447,6 +478,9 @@ def _normalize(ds: xr.Dataset) -> xr.Dataset:
     ----------
     ds : xarray.Dataset
         A file as opened.
+    frequency : str, optional
+        Frequency of the file; ``"monthly"`` puts every step at the start of
+        its month (see :func:`month_starts`).
 
     Returns
     -------
@@ -457,6 +491,8 @@ def _normalize(ds: xr.Dataset) -> xr.Dataset:
     if "time" in ds.dims and "valid_time" in ds.variables:
         valid = ds["valid_time"].values
         ds = ds.drop_vars(["time", "valid_time"]).assign_coords(time=("time", valid))
+    if "time" in ds.dims and frequency == "monthly":
+        ds = ds.assign_coords(time=("time", month_starts(pd.DatetimeIndex(ds["time"].values))))
     ds = ds.drop_vars([n for n in ("step", "surface", "valid_time", "time") if n in ds.variables and n not in ds.dims])
     vertical = next((n for n in VERTICAL_NAMES if n in ds.dims), None)
     if vertical and vertical != "pressure_level":
@@ -537,7 +573,10 @@ def open_assets(assets: Sequence[dict[str, Any]], variables: Sequence[str] | Non
             for year in sorted(by_year, key=lambda y: (y is None, y)):
                 chosen = _newest_first(by_year[year])[0]
                 parts.append(
-                    _normalize(xr.open_dataset(chosen["path"], engine="h5netcdf", chunks={}, decode_timedelta=False))
+                    _normalize(
+                        xr.open_dataset(chosen["path"], engine="h5netcdf", chunks={}, decode_timedelta=False),
+                        chosen["frequency"],
+                    )
                 )
             if "time" in parts[0].dims:
                 columns.append(xr.concat(parts, dim="time", data_vars="minimal", coords="minimal", compat="override"))

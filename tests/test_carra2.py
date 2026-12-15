@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from snow4flow_db import Catalog, Database
@@ -216,3 +217,43 @@ def test_duplicate_years_use_one_file(cache: Path, tmp_path: Path):
     ds = Database(db).query(dataset="carra2", variable="2m_temperature").to_xarray()
     assert ds.sizes["time"] == 366
     assert float(ds["t2m"].isel(time=0, y=0, x=0)) == 7.0  # the file with a request digest wins
+
+
+def test_monthly_means_are_at_the_start_of_their_month(tmp_path: Path):
+    """
+    Check that forecast fields, stamped 12 h before the month, get the month's own date.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    root = tmp_path / "cds"
+    stem = "_cds_reanalysis-pan-carra-means"
+    for year in (1991, 1992):
+        months = pd.date_range(f"{year}-01-01", periods=12, freq="MS")
+        write_cds_file(root / "t2m" / f"{stem}_2m_temperature_{year}.nc", ["t2m"], months)
+        write_cds_file(
+            root / "tp" / f"{stem}_total_precipitation_{year}.nc", ["tp"], months - pd.Timedelta(hours=12), value=year
+        )
+    db = tmp_path / "snow4flow.db"
+    with Catalog(db) as catalog:
+        carra2.ingest(catalog, root, root="test")
+        # A catalog from before the dates were moved is corrected by the next ingest, once.
+        catalog.con.execute("UPDATE assets SET time_start = '1991-12-31T12:00:00' WHERE relpath LIKE 'tp/%1992.nc'")
+        catalog.commit()
+        assert carra2.ingest(catalog, root, root="test")["added"] == 1
+        assert carra2.ingest(catalog, root, root="test")["added"] == 0
+    database = Database(db)
+
+    december = database.query(dataset="carra2", variable="tp", frequency="monthly", time="1992-12")
+    assert [a["year"] for a in december.assets] == [1992]
+    assert (december.assets[0]["time_start"], december.assets[0]["time_end"]) == (
+        "1992-01-01T00:00:00",
+        "1992-12-01T00:00:00",
+    )
+
+    ds = database.query(dataset="carra2", frequency="monthly").to_xarray()
+    assert list(ds.indexes["time"]) == list(pd.date_range("1991-01-01", periods=24, freq="MS"))
+    assert int(ds["tp"].isnull().sum()) == 0 and int(ds["t2m"].isnull().sum()) == 0
+    assert (ds["tp"].sel(time="1992") == 1992).all() and ds.sel(time="1992").sizes["time"] == 12
